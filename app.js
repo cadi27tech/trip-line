@@ -108,16 +108,16 @@ const newUid = () => `u${Date.now().toString(36)}${(uidSeq++).toString(36)}`;
 function freshState() {
   const days = {};
   for (const d of DATA.days) days[d.date] = d.items.map((it, i) => ({ ...it, uid: `${d.date}-${i}` }));
-  return { v: 1, days, places: {}, prefs: { fromNow: true, theme: 'auto' } };
+  return { v: 1, days, places: {}, todo: {}, base: Object.fromEntries(Object.entries(days).map(([d, a]) => [d, JSON.stringify(a)])), prefs: { fromNow: true, theme: 'auto' } };
 }
 function loadState() {
   const s = LS.get('tm.state', null);
   if (!s || s.v !== 1) return freshState();
-  const f = freshState();
-  for (const d of Object.keys(f.days)) if (!s.days[d]) s.days[d] = f.days[d];
-  s.prefs = { ...f.prefs, ...(s.prefs || {}) };
-  s.places = s.places || {};
-  return s;
+  const f = freshState(); s.days = s.days || {};
+  // plan updates: a day the user never touched follows the new plan, an edited day keeps the edits
+  if (!s.base) { const it = s.days['2027-01-01']?.find((x) => x.uid === '2027-01-01-0'); if (it?.t === '09:45') it.t = '09:30'; }
+  for (const d of Object.keys(f.days)) if (!s.days[d] || (s.base?.[d] && JSON.stringify(s.days[d]) === s.base[d])) s.days[d] = f.days[d];
+  return { ...f, ...s, base: f.base, prefs: { ...f.prefs, ...s.prefs } };
 }
 function save() { LS.set('tm.state', S); }
 const POI = {};
@@ -669,7 +669,13 @@ function renderWallet() {
     <div class="t-qr"><img alt="QR code ${esc(w.code)}" src="${DATA.qr[w.qr]}"></div></div>`).join('');
   const row = (w) => `<div class="wrow"><div class="a">${esc(w.title)}</div><div class="b">${esc(w.when || '')}</div><div class="c ${/NOT BOOKED/.test(w.ref) ? 'alert' : ''}">${esc(w.ref)}${w.note ? `. ${esc(w.note)}` : ''}</div>${w.tel ? `<a class="b" href="tel:${esc(w.tel.replace(/[^+\d]/g, ''))}">${esc(w.tel)}</a>` : ''}</div>`;
   const grp = (pre) => W.filter((w) => !w.qr && w.k.startsWith(pre)).map(row).join('');
-  el.innerHTML = `${tickets}<div class="section-h">To do</div>${grp('t')}<div class="section-h">Flights</div>${grp('f')}<div class="section-h">Hotels</div>${grp('h')}<div class="section-h">Reservations</div>${grp('r')}`;
+  const td = [...(DATA.todo || [])].sort((a, b) => !!S.todo?.[a.id] - !!S.todo?.[b.id] || a.by.localeCompare(b.by)), left = td.filter((t) => !S.todo?.[t.id]).length;
+  const todo = td.map((t) => {
+    const done = S.todo?.[t.id], late = !done && t.by < todayStr();
+    return `<div class="todo ${done ? 'done' : ''}"><button class="chk" data-t="${t.id}" aria-pressed="${!!done}" aria-label="${done ? 'Mark not done' : 'Mark done'}: ${esc(t.x)}"><svg><use href="#i-check"/></svg></button><div><div class="a">${esc(t.x)}</div>${t.s ? `<div class="b">${esc(t.s)}</div>` : ''}<div class="b ${late ? 'late' : ''}">${late ? 'Was due' : 'By'} ${dateLabel(t.by)}</div></div></div>`;
+  }).join('');
+  el.innerHTML = `${tickets}<div class="section-h">To do, ${left} left</div>${todo}<div class="section-h">Train</div>${grp('t')}<div class="section-h">Flights</div>${grp('f')}<div class="section-h">Hotels</div>${grp('h')}<div class="section-h">Reservations</div>${grp('r')}`;
+  for (const b of $$('.todo .chk', el)) b.onclick = () => { S.todo = { ...S.todo, [b.dataset.t]: !S.todo?.[b.dataset.t] }; save(); renderWallet(); };
 }
 
 /* ---------------- settings ---------------- */
@@ -1051,7 +1057,7 @@ const API = {
 async function boot() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   DATA = await unlock(); TR = createTransit(DATA.metro);
-  S = loadState(); applyTheme();
+  S = loadState(); save(); applyTheme();
   me = LS.get('tm.me', null); if (me && Date.now() - me.t > 6 * 3600e3) me = null;
   initMap(); initSheet();
   const t = todayStr();

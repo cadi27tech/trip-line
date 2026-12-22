@@ -311,3 +311,13 @@ a.btn { color: var(--text); }
 a.btn.accent { color: #fff; }
 .tr-steps .tk .ln svg { width: 14px; height: 14px; color: inherit; display: block; margin: 2px auto; }
 .s-top input:focus-visible { outline-offset: -2px; }
+
+/* to-do list */
+.todo { display: grid; grid-template-columns: 44px 1fr; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.todo .chk { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; box-shadow: inset 0 0 0 1px var(--line-2); color: transparent; }
+.todo .chk svg { width: 20px; height: 20px; }
+.todo .chk[aria-pressed="true"] { background: var(--accent); color: #fff; box-shadow: none; }
+.todo .a { font-weight: 500; }
+.todo .b { font-size: 13px; color: var(--text-2); margin-top: 2px; overflow-wrap: anywhere; }
+.todo .late { color: var(--bad); }
+.todo.done .a { color: var(--text-3); text-decoration: line-through; }
