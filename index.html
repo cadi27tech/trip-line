@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>Trip Line</title>
+<meta name="description" content="Offline trip map for 27 Dec 2026 - 6 Jan 2027">
+<meta name="theme-color" content="#f3f4f5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#131518" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="map" aria-label="Map"></div>
+
+<header class="topbar">
+  <div class="days" id="days" role="tablist" aria-label="Trip days"></div>
+  <button class="icon-btn" id="btn-settings" aria-label="Settings"><svg><use href="#i-settings"/></svg></button>
+</header>
+
+<div class="fabs">
+  <button class="fab" id="btn-near" aria-label="Find shops, food and services nearby"><svg><use href="#i-near"/></svg></button>
+  <button class="fab" id="btn-fit" aria-label="Show the whole day"><svg><use href="#i-route"/></svg></button>
+  <button class="fab" id="btn-locate" aria-label="Show my location"><svg><use href="#i-locate"/></svg></button>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<section class="sheet" id="sheet" aria-label="Trip panel">
+  <div class="sheet-grip" id="grip"><span></span></div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="day" aria-selected="true">Day</button>
+    <button role="tab" data-tab="places">Places</button>
+    <button role="tab" data-tab="wallet">Wallet</button>
+    <button role="tab" data-tab="ask">Ask</button>
+  </nav>
+  <div class="sheet-body" id="sheet-body">
+    <div class="pane" id="pane-day"></div>
+    <div class="pane" id="pane-places" hidden></div>
+    <div class="pane" id="pane-wallet" hidden></div>
+    <div class="pane pane-ask" id="pane-ask" hidden></div>
+  </div>
+</section>
+
+<div class="overlay" id="overlay" hidden></div>
+<section class="card-sheet" id="detail" hidden aria-modal="true" role="dialog"></section>
+<section class="driver" id="driver" hidden role="dialog" aria-label="Driver card"></section>
+
+<div class="lock" id="lock" hidden>
+  <form class="lock-box" id="lock-form">
+    <h1>Trip Line</h1>
+    <p>Enter the trip passphrase once. It stays on this phone.</p>
+    <input id="lock-pass" type="password" autocomplete="current-password" placeholder="Passphrase" required>
+    <button class="btn primary" type="submit">Unlock</button>
+    <p class="err" id="lock-err"></p>
+  </form>
+</div>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></symbol>
+    <symbol id="i-locate" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="7"/></symbol>
+    <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M8 19h7.5a3.5 3.5 0 0 0 0-7h-7a3.5 3.5 0 0 1 0-7H16"/></symbol>
+    <symbol id="i-walk" viewBox="0 0 24 24"><circle cx="13" cy="4" r="1.5"/><path d="m9 20 2.5-6.5L14 16v4M8 11l3-3.5 3 1.5 2 3M11.5 13.5 10 9"/></symbol>
+    <symbol id="i-car" viewBox="0 0 24 24"><path d="M5 17h14v-4l-2-5H7l-2 5v4Z"/><circle cx="8" cy="17" r="1.5"/><circle cx="16" cy="17" r="1.5"/><path d="M5 13h14"/></symbol>
+    <symbol id="i-metro" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="14" rx="3"/><path d="M6 11h12M9 21l1.5-4M15 21l-1.5-4"/><circle cx="9.5" cy="14" r=".6"/><circle cx="14.5" cy="14" r=".6"/></symbol>
+    <symbol id="i-train" viewBox="0 0 24 24"><path d="M7 3h10a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3ZM4 10h16M8 21l2-4M16 21l-2-4"/></symbol>
+    <symbol id="i-ferry" viewBox="0 0 24 24"><path d="M3 18c2 1.5 4 1.5 6 0 2 1.5 4 1.5 6 0 2 1.5 4 1.5 6 0M5 15l1-5h12l1 5M9 10V6h6v4"/></symbol>
+    <symbol id="i-plane" viewBox="0 0 24 24"><path d="M10.5 13.5 4 16l-1-1.5 6-4.5V5a1.5 1.5 0 0 1 3 0v5l6 4.5-1 1.5-6.5-2.5V18l2 1.5V21l-3.5-1L5.5 21v-1.5l2-1.5Z" transform="translate(1.5 0)"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M5 12h13M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2Z"/></symbol>
+    <symbol id="i-nav" viewBox="0 0 24 24"><path d="M12 3 20 21l-8-4-8 4 8-18Z"/></symbol>
+    <symbol id="i-near" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M4 12h4M16 12h4M12 4v4M12 16v4"/><circle cx="12" cy="12" r="1.5"/></symbol>
+  </defs>
+</svg>
+
+<script src="vendor/leaflet.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

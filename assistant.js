@@ -1,0 +1,296 @@
+/* Trip assistant: Claude with live location, itinerary-editing tools and web search. Runs in the browser with the user's own key. */
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
+};
+const DEFAULT_MODEL = 'claude-opus-5-5';
+let Anthropic = null;
+let busy = false;
+let chat = LS.get('tm.chat', { msgs: [], view: [] });
+let compat = LS.get('tm.ai.compat', { fallbacks: true, cache: true });
+
+const SYSTEM_TPL = `You are the travel assistant inside Trip Line, a private map app for two travellers.
+
+What you can do:
+- Read the live situation with get_context (current time, their GPS position, today's plan with computed times) before answering anything about "now", "here", "next" or "nearby".
+- Change their plan in the app with add_stop, update_stop, move_stop, remove_stop, optimize_day and create_place. Changes apply immediately and the user can undo them, so act when they ask for a change instead of asking for permission. Say briefly what you changed.
+- Find real places with web_search and web_fetch, and coordinates with geocode. OpenStreetMap search is weak inside mainland China: when you add a mainland place you cannot pin exactly, create it with approx true and its Chinese name in zh, so the Go button opens Amap by name.
+- Estimate travel with route. Show something on their map with show_on_map.
+
+What you cannot do: book, pay, call or message anyone. Never say something is booked unless the plan already says so. Bookings and payments are the user's decision.
+
+{{BRIEF}}
+
+When you suggest a new place, check with web_search that it is open on that date and time, and give the price level. The user is on a phone on the street and waiting: use at most 3 web searches and 2 page reads per request unless asked to research deeply, never repeat a search, and when hours stay unconfirmed say so in one line instead of searching more. Times are local to each city. Answer in short plain sentences, sentence case, no headings unless needed, no em dashes or en dashes. Use the user's language.`;
+const systemPrompt = () => SYSTEM_TPL.replace('{{BRIEF}}', A?.data?.brief || '');
+
+const TOOLS = [
+  { name: 'get_context', description: 'Current local time and date, the user GPS position with accuracy and nearest saved places, and the computed plan for today (or the selected day) with times, travel legs and late warnings. Call this first for anything about now, here, next or nearby.', input_schema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'get_day', description: 'The plan for one day: each stop with uid, place id, name, computed start time, fixed flag, minutes spent, optional/skipped/done flags, the travel leg into it and lateness.', input_schema: { type: 'object', properties: { date: { type: 'string', description: 'YYYY-MM-DD' } }, required: ['date'], additionalProperties: false } },
+  { name: 'search_places', description: 'Search the saved places of the trip (restaurants, bars, sights, hotels, stations) by text, city and category. Returns ids usable in add_stop.', input_schema: { type: 'object', properties: { query: { type: 'string' }, city: { type: 'string', enum: ['ist', 'gz', 'hk', 'sz', 'mo'] }, category: { type: 'string', enum: ['stay', 'move', 'eat', 'drink', 'see', 'relax'] }, near_me: { type: 'boolean', description: 'Sort by distance from the user' }, limit: { type: 'integer' } }, additionalProperties: false } },
+  { name: 'geocode', description: 'Find coordinates for an address or place name with OpenStreetMap. Good in Istanbul, Hong Kong and Macau; weak for small businesses in mainland China.', input_schema: { type: 'object', properties: { query: { type: 'string' }, city: { type: 'string', enum: ['ist', 'gz', 'hk', 'sz', 'mo'] } }, required: ['query', 'city'], additionalProperties: false } },
+  { name: 'create_place', description: 'Save a new place so it can be added to the plan. Returns its id.', input_schema: { type: 'object', properties: { name: { type: 'string' }, zh: { type: 'string', description: 'Chinese name and address for mainland, HK or Macau places' }, city: { type: 'string', enum: ['ist', 'gz', 'hk', 'sz', 'mo'] }, category: { type: 'string', enum: ['stay', 'move', 'eat', 'drink', 'see', 'relax'] }, lat: { type: 'number' }, lon: { type: 'number' }, note: { type: 'string', description: 'What to order or see, price level, hours' }, open: { type: 'string', description: 'Opening time HH:MM if known' }, approx: { type: 'boolean', description: 'True when the coordinates are only the area, not the exact door' } }, required: ['name', 'city', 'category', 'lat', 'lon'], additionalProperties: false } },
+  { name: 'add_stop', description: 'Add a saved place to a day. Without position it is inserted where it adds the least travel.', input_schema: { type: 'object', properties: { date: { type: 'string' }, place_id: { type: 'string' }, position: { type: 'integer', description: '0-based index to insert before' }, time: { type: 'string', description: 'HH:MM' }, fixed: { type: 'boolean' }, duration_min: { type: 'integer' }, note: { type: 'string' }, optional: { type: 'boolean' } }, required: ['date', 'place_id'], additionalProperties: false } },
+  { name: 'update_stop', description: 'Change a stop: time, fixed, minutes, note, optional, skipped or done.', input_schema: { type: 'object', properties: { date: { type: 'string' }, uid: { type: 'string' }, time: { type: 'string' }, fixed: { type: 'boolean' }, duration_min: { type: 'integer' }, note: { type: 'string' }, optional: { type: 'boolean' }, skipped: { type: 'boolean' }, done: { type: 'boolean' } }, required: ['date', 'uid'], additionalProperties: false } },
+  { name: 'move_stop', description: 'Move a stop to another position in its day.', input_schema: { type: 'object', properties: { date: { type: 'string' }, uid: { type: 'string' }, to_index: { type: 'integer' } }, required: ['date', 'uid', 'to_index'], additionalProperties: false } },
+  { name: 'remove_stop', description: 'Remove a stop from a day.', input_schema: { type: 'object', properties: { date: { type: 'string' }, uid: { type: 'string' } }, required: ['date', 'uid'], additionalProperties: false } },
+  { name: 'optimize_day', description: 'Reorder the flexible stops of a day for the least travel and waiting, keeping fixed stops at their times. from_now on today keeps finished stops and plans the rest from the user position.', input_schema: { type: 'object', properties: { date: { type: 'string' }, from_now: { type: 'boolean' } }, required: ['date'], additionalProperties: false } },
+  { name: 'route', description: 'Road route time and distance between the user or a saved place and a saved place.', input_schema: { type: 'object', properties: { from: { type: 'string', description: 'place id or "me"' }, to: { type: 'string', description: 'place id' }, mode: { type: 'string', enum: ['walk', 'drive'] } }, required: ['from', 'to', 'mode'], additionalProperties: false } },
+  { name: 'show_on_map', description: 'Show a place or a whole day on the user map.', input_schema: { type: 'object', properties: { place_id: { type: 'string' }, date: { type: 'string' } }, additionalProperties: false } },
+].map((t) => ({ ...t, eager_input_streaming: true }));
+const SERVER_TOOLS = [
+  { type: 'web_search_20260209', name: 'web_search', max_uses: 3 },
+  { type: 'web_fetch_20260209', name: 'web_fetch', max_uses: 2 },
+];
+
+/* ---------- input validation (eager streaming means inputs are not server-validated) ---------- */
+function validate(tool, input) {
+  const s = TOOLS.find((t) => t.name === tool)?.input_schema; if (!s) return 'unknown tool';
+  if (!input || typeof input !== 'object') return 'input is not an object';
+  for (const r of s.required || []) if (input[r] == null) return `missing ${r}`;
+  for (const [k, v] of Object.entries(input)) {
+    const p = s.properties[k]; if (!p) return `unknown field ${k}`;
+    if (p.type === 'string' && typeof v !== 'string') return `${k} must be a string`;
+    if ((p.type === 'number' || p.type === 'integer') && typeof v !== 'number') return `${k} must be a number`;
+    if (p.type === 'boolean' && typeof v !== 'boolean') return `${k} must be true or false`;
+    if (p.enum && !p.enum.includes(v)) return `${k} must be one of ${p.enum.join(', ')}`;
+  }
+  if (input.time && !/^\d{2}:\d{2}$/.test(input.time)) return 'time must be HH:MM';
+  return null;
+}
+
+/* ---------- tool execution ---------- */
+function dayRows(A, date) {
+  const { rows } = A.schedule(date, { fromNow: A.state.prefs.fromNow });
+  return rows.map((r, i) => ({
+    i, uid: r.it.uid, place_id: r.it.p, name: r.p.n, city: r.p.c, start: r.skipped ? null : A.fmtT(r.start), planned_time: r.it.t || null,
+    fixed: !!r.it.f, minutes: r.it.d || 0, optional: !!r.it.o, skipped: !!r.it.skip, done: !!r.it.done, note: r.it.x || undefined,
+    leg_in: r.leg ? { mode: r.leg.mode, minutes: r.leg.min, km: +r.leg.km.toFixed(2), from_user: !!r.fromMe } : null,
+    late_min: r.late > 0 ? Math.round(r.late) : undefined,
+  }));
+}
+async function runTool(A, name, x, edits) {
+  const S = A.state;
+  const dayOk = (d) => { if (!S.days[d]) throw new Error(`no plan for ${d}; trip days are ${Object.keys(S.days).join(', ')}`); };
+  switch (name) {
+    case 'get_context': {
+      const now = new Date(); const today = A.todayStr();
+      const date = S.days[today] ? today : A.selDate;
+      const me = A.me;
+      const near = me ? Object.entries(A.allPlaces()).map(([id, p]) => ({ id, name: p.n, city: p.c, km: +A.km(me, p).toFixed(2) })).sort((a, b) => a.km - b.km).slice(0, 8) : [];
+      return { local_time: now.toLocaleString('en-GB', { hour12: false }), utc_offset_min: -now.getTimezoneOffset(), today, trip_day: !!S.days[today], selected_day: A.selDate,
+        location: me ? { lat: +me.lat.toFixed(5), lon: +me.lon.toFixed(5), accuracy_m: Math.round(me.acc || 0), age_s: Math.round((Date.now() - me.t) / 1000) } : 'unknown (no GPS fix yet)',
+        nearest_saved_places: near, plan_date: date, plan_from_now: S.prefs.fromNow, plan: dayRows(A, date) };
+    }
+    case 'get_day': dayOk(x.date); return { date: x.date, title: A.data.days.find((d) => d.date === x.date)?.title, plan: dayRows(A, x.date) };
+    case 'search_places': {
+      const q = (x.query || '').toLowerCase();
+      let list = Object.entries(A.allPlaces()).map(([id, p]) => ({ id, name: p.n, zh: p.zh, city: p.c, category: p.cat, note: p.note, tags: p.tags, approx: !!p.approx, km_from_me: A.me ? +A.km(A.me, p).toFixed(2) : undefined }));
+      if (x.city) list = list.filter((p) => p.city === x.city);
+      if (x.category) list = list.filter((p) => p.category === x.category);
+      if (q) list = list.filter((p) => `${p.name} ${p.zh || ''} ${p.note || ''} ${(p.tags || []).join(' ')}`.toLowerCase().includes(q));
+      if (x.near_me && A.me) list.sort((a, b) => a.km_from_me - b.km_from_me);
+      return list.slice(0, x.limit || 15);
+    }
+    case 'geocode': {
+      const box = { ist: '28.6,41.3,29.5,40.8', gz: '113.0,23.5,113.7,22.9', hk: '113.82,22.57,114.45,22.15', sz: '113.75,22.82,114.4,22.45', mo: '113.52,22.22,113.6,22.1' }[x.city];
+      const r = await fetch(`https://nominatim.openstreetmap.org/search?${new URLSearchParams({ q: x.query, format: 'jsonv2', limit: '5', viewbox: box, bounded: '1' })}`);
+      const j = await r.json();
+      return j.map((h) => ({ lat: +(+h.lat).toFixed(6), lon: +(+h.lon).toFixed(6), name: h.display_name, type: h.type }));
+    }
+    case 'create_place': {
+      const id = `c_${x.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 24)}_${Math.random().toString(36).slice(2, 5)}`;
+      S.places[id] = { n: x.name, zh: x.zh, c: x.city, cat: x.category, lat: x.lat, lon: x.lon, note: x.note, open: x.open, approx: x.approx ? 1 : undefined, custom: 1 };
+      A.save(); edits.push(`Saved ${x.name}`); return { place_id: id };
+    }
+    case 'add_stop': {
+      dayOk(x.date); if (!A.P(x.place_id)) throw new Error(`unknown place ${x.place_id}`);
+      const p = A.P(x.place_id);
+      const item = { p: x.place_id, uid: A.newUid(), d: x.duration_min ?? (p.cat === 'eat' ? 60 : p.cat === 'drink' ? 45 : 30), t: x.time, f: x.fixed ? 1 : 0, x: x.note, o: x.optional ? 1 : 0 };
+      const at = x.position != null ? Math.max(0, Math.min(x.position, S.days[x.date].length)) : A.bestInsertIndex(x.date, item);
+      S.days[x.date].splice(at, 0, item); A.save(); A.refresh(x.date);
+      edits.push(`Added ${p.n} to ${A.dateLabel(x.date)}`); return { uid: item.uid, index: at, plan: dayRows(A, x.date) };
+    }
+    case 'update_stop': {
+      dayOk(x.date); const it = S.days[x.date].find((i) => i.uid === x.uid); if (!it) throw new Error(`no stop ${x.uid} on ${x.date}`);
+      if (x.time !== undefined) it.t = x.time; if (x.fixed !== undefined) it.f = x.fixed ? 1 : 0; if (x.duration_min !== undefined) it.d = x.duration_min;
+      if (x.note !== undefined) it.x = x.note; if (x.optional !== undefined) it.o = x.optional ? 1 : 0; if (x.skipped !== undefined) it.skip = x.skipped; if (x.done !== undefined) it.done = x.done;
+      A.save(); A.refresh(x.date); edits.push(`Updated ${A.P(it.p).n}`); return { plan: dayRows(A, x.date) };
+    }
+    case 'move_stop': {
+      dayOk(x.date); const arr = S.days[x.date]; const i = arr.findIndex((s) => s.uid === x.uid); if (i < 0) throw new Error(`no stop ${x.uid}`);
+      const [it] = arr.splice(i, 1); arr.splice(Math.max(0, Math.min(x.to_index, arr.length)), 0, it); A.save(); A.refresh(x.date);
+      edits.push(`Moved ${A.P(it.p).n}`); return { plan: dayRows(A, x.date) };
+    }
+    case 'remove_stop': {
+      dayOk(x.date); const arr = S.days[x.date]; const it = arr.find((s) => s.uid === x.uid); if (!it) throw new Error(`no stop ${x.uid}`);
+      S.days[x.date] = arr.filter((s) => s !== it); A.save(); A.refresh(x.date); edits.push(`Removed ${A.P(it.p).n}`); return { plan: dayRows(A, x.date) };
+    }
+    case 'optimize_day': {
+      dayOk(x.date); const r = A.optimizeDay(x.date, { fromNow: !!x.from_now }); A.refresh(x.date);
+      if (r.changed) edits.push(`Reordered ${A.dateLabel(x.date)}`); return { changed: r.changed, minutes_saved: r.saved, plan: dayRows(A, x.date) };
+    }
+    case 'route': {
+      const from = x.from === 'me' ? A.me : A.P(x.from); const to = A.P(x.to);
+      if (!from) throw new Error(x.from === 'me' ? 'no GPS fix yet' : `unknown place ${x.from}`); if (!to) throw new Error(`unknown place ${x.to}`);
+      const r = await A.fetchRoute(x.mode === 'walk' ? 'foot' : 'car', from, to);
+      if (!r) return { straight_line_km: +A.km(from, to).toFixed(2), note: 'routing server unreachable' };
+      return { minutes: Math.round(x.mode === 'walk' ? r.min : r.min * 1.25 + 6), km: +r.km.toFixed(2), note: x.mode === 'drive' ? 'taxi estimate incl. pickup and traffic margin' : undefined };
+    }
+    case 'show_on_map': {
+      if (x.place_id) A.focusPlace(x.place_id); else if (x.date) A.focusDay(x.date);
+      return { shown: true };
+    }
+  }
+  throw new Error('unknown tool');
+}
+
+/* ---------- UI ---------- */
+function md(s) {
+  let h = esc(s);
+  h = h.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  return h;
+}
+let root, A;
+export function render(el, api, forceSetup) {
+  root = el; A = api;
+  const ai = LS.get('tm.ai', {});
+  if (!ai.key || forceSetup) return renderSetup(ai);
+  el.innerHTML = `<div class="ask-log" id="ask-log"></div>
+    <div class="ask-bar"><textarea id="ask-in" rows="1" placeholder="Ask or tell me what to change"></textarea><button class="send" id="ask-send" aria-label="Send"><svg><use href="#i-send"/></svg></button></div>`;
+  paint();
+  const inp = $('#ask-in');
+  inp.oninput = () => { inp.style.height = 'auto'; inp.style.height = `${Math.min(140, inp.scrollHeight)}px`; };
+  inp.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(pointer:fine)').matches) { e.preventDefault(); send(); } };
+  $('#ask-send').onclick = send;
+}
+function renderSetup(ai) {
+  root.innerHTML = `<div class="setup"><p>The assistant uses your own Anthropic API key. It is stored only on this phone and sent only to the API address below.</p>
+    <input id="ai-key" type="password" placeholder="sk-ant-..." value="${esc(ai.key || '')}" autocomplete="off">
+    <input id="ai-base" type="url" placeholder="API address" value="${esc(ai.base || 'https://api.anthropic.com')}">
+    <input id="ai-model" type="text" placeholder="Model" value="${esc(ai.model || DEFAULT_MODEL)}">
+    <p>Inside mainland China and Hong Kong the API can refuse connections from local addresses. If messages fail there, use an eSIM that routes through Singapore or Europe, or put a proxy address above.</p>
+    <button class="btn primary" id="ai-save">Save</button>
+    <button class="btn ghost" id="ai-new">Start a new conversation</button></div>`;
+  $('#ai-save').onclick = () => { LS.set('tm.ai', { key: $('#ai-key').value.trim(), base: $('#ai-base').value.trim() || 'https://api.anthropic.com', model: $('#ai-model').value.trim() || DEFAULT_MODEL }); render(root, A); };
+  $('#ai-new').onclick = () => { chat = { msgs: [], view: [] }; LS.set('tm.chat', chat); render(root, A); };
+}
+function paint(streaming) {
+  const log = $('#ask-log'); if (!log) return;
+  if (!chat.view.length && !streaming) {
+    log.innerHTML = `<div class="ask-empty"><div>Ask about where you are, what is next, or tell me what to change. I can see your location and your plan, search the web and edit the plan.</div>
+      <div class="sugg">${['What is next and how do we get there?', 'We are tired, simplify the rest of today', 'Find a good craft beer bar near us that is open now', 'Move tomorrow lunch one hour later'].map((s) => `<button class="chip">${s}</button>`).join('')}</div>
+      <button class="btn small ghost" id="ai-settings">Assistant settings</button></div>`;
+    for (const b of log.querySelectorAll('.sugg .chip')) b.onclick = () => { $('#ask-in').value = b.textContent; send(); };
+    $('#ai-settings').onclick = () => render(root, A, true);
+    return;
+  }
+  log.innerHTML = chat.view.map((v, i) => {
+    if (v.role === 'user') return `<div class="msg user">${esc(v.text)}</div>`;
+    if (v.role === 'act') return `<div class="act ${v.edit ? 'edit' : ''}"><svg><use href="#${v.edit ? 'i-check' : 'i-sparkle'}"/></svg>${esc(v.text)}${v.undo != null ? ` <button class="btn small ghost" data-undo="${i}">Undo</button>` : ''}</div>`;
+    return `<div class="msg bot">${md(v.text)}</div>`;
+  }).join('') + (streaming ? `<div class="msg bot" id="live">${md(streaming === true ? '' : streaming)}</div>` : '') + (busy && !streaming ? '<div class="typing">Thinking</div>' : '') +
+    (!busy ? '<button class="btn small ghost" id="ai-clear" style="justify-self:start">New conversation</button>' : '');
+  for (const b of log.querySelectorAll('[data-undo]')) b.onclick = () => undo(+b.dataset.undo);
+  $('#ai-clear') && ($('#ai-clear').onclick = () => { chat = { msgs: [], view: [] }; LS.set('tm.chat', chat); paint(); });
+  const body = $('#sheet-body'); body.scrollTop = body.scrollHeight;
+}
+function persist() {
+  // keep the stored history bounded; cut only at a plain user text turn so tool pairs stay intact
+  let msgs = chat.msgs;
+  while (JSON.stringify(msgs).length > 600000) {
+    const cut = msgs.findIndex((m, i) => i > 0 && m.role === 'user' && typeof m.content === 'string');
+    if (cut <= 0) { msgs = []; break; } msgs = msgs.slice(cut);
+  }
+  chat.msgs = msgs; chat.view = chat.view.slice(-120);
+  LS.set('tm.chat', chat);
+}
+function undo(i) {
+  const v = chat.view[i]; if (!v?.snapshot) return;
+  A.setState(JSON.parse(v.snapshot)); v.undo = null; v.text += ' (undone)'; delete v.snapshot;
+  chat.msgs.push({ role: 'user', content: 'I pressed Undo: the plan edits from your previous reply were reverted.' });
+  chat.msgs.push({ role: 'assistant', content: 'Understood, the previous edits are reverted.' });
+  persist(); A.refresh(A.selDate); paint();
+}
+
+async function client() {
+  if (!Anthropic) Anthropic = (await import('./vendor/anthropic.mjs')).default;
+  const ai = LS.get('tm.ai', {});
+  return { c: new Anthropic({ apiKey: ai.key, baseURL: ai.base || undefined, dangerouslyAllowBrowser: true, maxRetries: 2, timeout: 180000 }), model: ai.model || DEFAULT_MODEL };
+}
+function params(model) {
+  const p = { model, max_tokens: 16000, thinking: { type: 'adaptive' }, system: systemPrompt(), tools: [...TOOLS, ...SERVER_TOOLS], messages: chat.msgs };
+  if (compat.fallbacks) { p.betas = ['server-side-fallback-2026-07-01']; p.fallbacks = 'default'; }
+  if (compat.cache) p.cache_control = { type: 'ephemeral' };
+  return p;
+}
+
+async function send() {
+  if (busy) return;
+  const inp = $('#ask-in'); const text = inp.value.trim(); if (!text) return;
+  inp.value = ''; inp.style.height = 'auto';
+  busy = true;
+  const snapshot = JSON.stringify(A.state);
+  chat.msgs.push({ role: 'user', content: text });
+  chat.view.push({ role: 'user', text });
+  paint();
+  const edits = [];
+  try {
+    const { c, model } = await client();
+    let drops = 0;
+    for (let turn = 0; turn < 12; turn++) {
+      let live = '';
+      let msg;
+      try {
+        const stream = c.beta.messages.stream(params(model));
+        stream.on('text', (d) => { live += d; const el = $('#live'); if (el) el.innerHTML = md(live); else paint(live); });
+        msg = await stream.finalMessage();
+      } catch (err) {
+        const m = String(err?.message || err);
+        if (err?.status === 400 && compat.fallbacks && /fallback|beta/i.test(m)) { compat.fallbacks = false; LS.set('tm.ai.compat', compat); turn--; continue; }
+        if (err?.status === 400 && compat.cache && /cache_control/i.test(m)) { compat.cache = false; LS.set('tm.ai.compat', compat); turn--; continue; }
+        // mobile data drops mid-stream: nothing was saved from this turn, so retry it a few times
+        if ((!err?.status || err.status >= 500 || err.status === 529) && drops < 3 && navigator.onLine !== false) { drops++; paint(); await new Promise((r) => setTimeout(r, 1500 * drops)); turn--; continue; }
+        throw err;
+      }
+      const textOut = msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+      if (msg.stop_reason === 'refusal') { chat.view.push({ role: 'bot', text: textOut || 'The model declined this request. Try rephrasing it.' }); break; }
+      chat.msgs.push({ role: 'assistant', content: msg.content });
+      for (const b of msg.content) if (b.type === 'server_tool_use') chat.view.push({ role: 'act', text: b.name === 'web_search' ? `Searched the web: ${b.input?.query || ''}` : `Read ${b.input?.url || 'a page'}` });
+      if (textOut.trim()) chat.view.push({ role: 'bot', text: textOut.trim() });
+      if (msg.stop_reason === 'pause_turn') { paint(); continue; }
+      const uses = msg.content.filter((b) => b.type === 'tool_use');
+      if (msg.stop_reason === 'max_tokens') { chat.view.push({ role: 'act', text: 'The answer was cut off. Ask me to continue.' }); break; }
+      if (!uses.length) break;
+      const results = [];
+      for (const u of uses) {
+        const bad = validate(u.name, u.input);
+        if (bad) { results.push({ type: 'tool_result', tool_use_id: u.id, is_error: true, content: `Invalid input: ${bad}` }); continue; }
+        try {
+          const out = await runTool(A, u.name, u.input, edits);
+          results.push({ type: 'tool_result', tool_use_id: u.id, content: JSON.stringify(out) });
+          if (u.name === 'get_context') chat.view.push({ role: 'act', text: 'Checked your location and plan' });
+        } catch (e) {
+          results.push({ type: 'tool_result', tool_use_id: u.id, is_error: true, content: String(e.message || e) });
+        }
+      }
+      chat.msgs.push({ role: 'user', content: results });
+      paint(true);
+    }
+  } catch (err) {
+    const st = err?.status; const m = String(err?.message || err);
+    let hint = '';
+    if (st === 401) hint = ' Check the API key in assistant settings.';
+    else if (st === 403) hint = ' The API may be refusing this network. Try another connection or a proxy address in assistant settings.';
+    else if (st === 429) hint = ' Rate limit, wait a minute.';
+    else if (!navigator.onLine || /fetch|network/i.test(m)) hint = ' No connection right now. The map and plan still work offline.';
+    chat.view.push({ role: 'act', text: `Request failed${st ? ` (${st})` : ''}.${hint}` });
+    // drop a dangling user turn so the history stays valid
+    const last = chat.msgs[chat.msgs.length - 1];
+    if (last?.role === 'user' && typeof last.content === 'string') chat.msgs.pop();
+  }
+  if (edits.length) chat.view.push({ role: 'act', edit: true, text: edits.join('. '), undo: 1, snapshot });
+  busy = false; persist(); paint();
+}
