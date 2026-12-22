@@ -1,5 +1,5 @@
-const VERSION = 'tl-v5';
-const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'assistant.js', 'transit.js', 'data.enc', 'manifest.webmanifest', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/anthropic.mjs', 'fonts/schibsted.woff2', 'icons/icon-192.png', 'icons/icon-512.png'];
+const VERSION = 'tl-v6';
+const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'assistant.js', 'transit.js', 'nav.js', 'data.enc', 'manifest.webmanifest', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/anthropic.mjs', 'fonts/schibsted.woff2', 'icons/icon-192.png', 'icons/icon-512.png'];
 const TILE_HOSTS = /(\.is\.autonavi\.com|^tile\.openstreetmap\.org)$/;
 const ROUTE_HOST = 'routing.openstreetmap.de';
 
@@ -20,7 +20,7 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   if (url.hostname === ROUTE_HOST) {
-    e.respondWith(fetch(req).then((res) => { const cl = res.clone(); caches.open('routes').then((c) => c.put(req, cl)); return res; }).catch(() => caches.match(req).then((r) => r || new Response('{"routes":[]}', { headers: { 'content-type': 'application/json' } }))));
+    e.respondWith(fetch(req).then((res) => { if (res.ok) { const cl = res.clone(); caches.open('routes').then((c) => c.put(req, cl)); } return res; }).catch(() => caches.match(req).then((r) => r || Response.error())));
     return;
   }
   if (url.origin === location.origin) {

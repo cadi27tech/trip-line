@@ -119,13 +119,13 @@ export function createTransit(data) {
   return { options, best: (a, b, m) => options(a, b, m)[0] || null, cityFor };
 }
 
-/* Hong Kong only: live timetable (buses, MTR, ferries) from Transitous. Returns the same shape as options(). */
-export async function liveOptions(a, b, when, busOnly) {
+/* Hong Kong and Bucharest: timetable (buses, MTR, ferries) from Transitous. Returns the same shape as options(). */
+export async function liveOptions(a, b, when, busOnly, tz = 'Asia/Hong_Kong', city = 'hk') {
   const q = new URLSearchParams({ fromPlace: `${a.lat},${a.lon}`, toPlace: `${b.lat},${b.lon}`, time: when.toISOString(), numItineraries: '4' }); if (busOnly) q.set('transitModes', 'BUS');
   const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 9000);
   try {
     const r = await fetch(`https://api.transitous.org/api/v5/plan?${q}`, { signal: ctl.signal }); if (!r.ok) return null;
-    const hm = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Hong_Kong' });
+    const hm = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: tz });
     const pt = (x) => ({ en: x.name, zh: '', lat: x.lat, lon: x.lon });
     const seen = new Map();
     for (const it of (await r.json()).itineraries || []) {
@@ -138,7 +138,7 @@ export async function liveOptions(a, b, when, busOnly) {
       const rides = legs.filter((l) => l.k === 'ride'); if (!rides.length) continue;
       const sig = rides.map((x) => x.line).join('|');
       if (seen.has(sig)) { if (seen.get(sig).also.length < 3) seen.get(sig).also.push(rides[0].dep); continue; }
-      seen.set(sig, { live: 1, city: 'hk', min: Math.round(it.duration / 60), legs, rides, changes: rides.length - 1, walk: legs.reduce((s, l) => s + (l.k === 'walk' ? l.min : 0), 0), sig, also: [] });
+      seen.set(sig, { live: 1, city, min: Math.round(it.duration / 60), legs, rides, changes: rides.length - 1, walk: legs.reduce((s, l) => s + (l.k === 'walk' ? l.min : 0), 0), sig, also: [] });
     }
     return [...seen.values()].sort((x, y) => x.min - y.min).slice(0, 3);
   } catch { return null; } finally { clearTimeout(tm); }
