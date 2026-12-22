@@ -14,6 +14,7 @@ const CITY = {
   hk: { name: 'Hong Kong', color: 'var(--c-hk)', hex: '#1f5fa8', amap: '香港', far: 'metro' },
   sz: { name: 'Shenzhen', color: 'var(--c-sz)', hex: '#0d7c8c', amap: '深圳', far: 'taxi' },
   mo: { name: 'Macau', color: 'var(--c-mo)', hex: '#a77712', amap: '澳门', far: 'taxi' },
+  buc: { name: 'Bucharest', color: '#55691c', hex: '#55691c', amap: '', far: 'metro' },   // practice day only
 };
 const CAT = { stay: 'Stay', move: 'Transport', eat: 'Eat', drink: 'Drink', see: 'See', relax: 'Relax' };
 const MODE = {
@@ -28,6 +29,8 @@ let S = null;               // user state (edits)
 let selDate = null;         // selected day
 let selUid = null;          // highlighted stop
 let me = null;              // {lat, lon, acc, t}
+let gps = null;             // last real position; differs from me only while pretending to be on the trip
+let TEST = null;            // test mode: {kind: 'here' | 'trip', date, off, state, ...}
 let heading = null;
 let follow = false;
 let map, baseCN, baseINT, mode = null, layers = {};
@@ -61,8 +64,11 @@ const fmtMin = (m) => (m < 60 ? `${Math.round(m)} min` : `${Math.floor(m / 60)} 
 /* ---------------- time ---------------- */
 const tmin = (t) => { if (!t) return null; const [h, m] = t.split(':').map(Number); return h * 60 + m; };
 const fmtT = (m) => { m = Math.round(m); const d = ((m % 1440) + 1440) % 1440; return `${String(Math.floor(d / 60)).padStart(2, '0')}:${String(d % 60).padStart(2, '0')}`; };
-const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
+const clock = () => new Date(Date.now() + (TEST?.off || 0));
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+// a night out belongs to the evening it started: until 03:00 it is still the day before (24:30, not 00:30)
+const todayStr = () => ymd(new Date(clock().getTime() - 3 * 3600e3));
+const nowMin = () => { const d = clock(); return d.getHours() * 60 + d.getMinutes() + (d.getHours() < 3 ? 1440 : 0); };
 const dayObj = (date) => DATA.days.find((d) => d.date === date);
 const dateLabel = (date) => { const d = new Date(date + 'T12:00:00'); return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }); };
 
@@ -119,7 +125,7 @@ function loadState() {
   for (const d of Object.keys(f.days)) if (!s.days[d] || (s.base?.[d] && JSON.stringify(s.days[d]) === s.base[d])) s.days[d] = f.days[d];
   return { ...f, ...s, base: f.base, prefs: { ...f.prefs, ...s.prefs } };
 }
-function save() { LS.set('tm.state', S); }
+function save() { if (TEST) { TEST.state = S; LS.set('tm.test', TEST); } else LS.set('tm.state', S); }
 const POI = {};
 const P = (id) => S.places[id] || DATA.places[id] || POI[id];
 const allPlaces = () => ({ ...DATA.places, ...S.places });
@@ -152,9 +158,12 @@ function schedule(date, { fromNow } = {}) {
   const useNow = fromNow && isToday;
   const rows = [];
   let prevP = null, prevEnd = null, lastStart = -1, nowInserted = false;
-  // a booking whose start time has passed means everything up to it is behind us, even if nothing was ticked
+  // a booking whose start time has passed means everything before it is behind us, even if nothing was ticked
   const now = nowMin(); let behind = -1, busyUntil = 0;
-  if (useNow) items.forEach((it, i) => { const t = tmin(it.t); if (it.f && !it.skip && t != null && t <= now) { behind = i; busyUntil = t + (it.d || 0); } });
+  if (useNow) items.forEach((it, i) => { const t = tmin(it.t); if (!it.f || it.skip || t == null || t > now) return;
+    const p = P(it.p), end = t + (it.d || 0), there = it.done || !me || now >= end || km(me, p) < (p.cat === 'move' ? 2.5 : 0.8);
+    if (there) { behind = i; busyUntil = end; } else { behind = i - 1; busyUntil = 0; }   // late and still on the way: this booking is next, not done
+  });
   const firstLive = useNow ? items.findIndex((it, i) => i > behind && !it.done && !it.skip && !(i === 0 && !it.d && items.length > 1)) : -1;
   items.forEach((it, idx) => {
     const p = P(it.p);
@@ -339,7 +348,7 @@ function fitWgs(points, pad = true) {
   if (want !== mode) setMode(want, [midLat, midLon], 13);
   const b = L.latLngBounds(points.map((p) => disp(p.lat, p.lon)));
   const peek = currentVisible();
-  map.fitBounds(b, { paddingTopLeft: [24, 148], paddingBottomRight: [64, (pad ? Math.min(peek, innerHeight * 0.55) : 0) + 24], maxZoom: 16, animate: true });
+  map.fitBounds(b, { paddingTopLeft: [24, TEST ? 196 : 148], paddingBottomRight: [64, (pad ? Math.min(peek, innerHeight * 0.55) : 0) + 24], maxZoom: 16, animate: true });
 }
 function markerIcon(n, color, cls = '') { return L.divIcon({ className: '', html: `<div class="mk ${cls}" style="--mc:${color}">${n}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }); }
 
@@ -414,9 +423,10 @@ function drawAll() { drawPins(); drawDay(); drawMe(); }
 function startGeo() {
   if (!('geolocation' in navigator)) return;
   navigator.geolocation.watchPosition((pos) => {
-    const first = !me;
-    me = { lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy, t: Date.now() };
-    LS.set('tm.me', me);
+    gps = { lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy, t: Date.now() };
+    LS.set('tm.me', gps);
+    if (TEST?.kind === 'trip') return;
+    const first = !me; me = gps;
     drawMe();
     if (follow) map.panTo(disp(me.lat, me.lon), { animate: true });
     if (first && selDate === todayStr()) { renderDay(); drawDay(); refineDay(selDate); }
@@ -479,7 +489,7 @@ function renderDays() {
   el.innerHTML = DATA.days.map((d) => {
     const dt = new Date(d.date + 'T12:00:00');
     return `<button class="day-chip ${d.date === today ? 'today' : ''}" role="tab" aria-selected="${d.date === selDate}" data-date="${d.date}" style="--chip:${CITY[d.city].hex}" aria-label="${dateLabel(d.date)}, ${CITY[d.city].name}">
-      <span class="wd">${dt.toLocaleDateString('en-GB', { weekday: 'short' })}</span><span class="dn">${dt.getDate()}</span><span class="cd"></span></button>`;
+      <span class="wd">${d.city === 'buc' ? 'Test' : dt.toLocaleDateString('en-GB', { weekday: 'short' })}</span><span class="dn">${dt.getDate()}</span><span class="cd"></span></button>`;
   }).join('');
   for (const b of $$('.day-chip', el)) b.onclick = () => selectDay(b.dataset.date, true);
   $(`.day-chip[aria-selected="true"]`, el)?.scrollIntoView({ inline: 'center', block: 'nearest' });
@@ -516,6 +526,7 @@ function renderDay() {
     <button class="btn small" id="b-opt"><svg><use href="#i-route"/></svg>Optimize</button>
     ${isToday ? `<button class="btn small ${S.prefs.fromNow ? 'accent' : ''}" id="b-now">From now</button>` : ''}
     <button class="btn small" id="b-add"><svg><use href="#i-plus"/></svg>Add place</button>
+    ${!TEST && todayStr() < DATA.days[0].date ? '<button class="btn small" id="b-test">Test it now</button>' : ''}
     <button class="btn small ghost" id="b-reset">Reset day</button>
   </div>`;
   if (lates.length) html += `<div class="warnbar">${lates.map((r) => `<div><b>${Math.round(r.late)} min late</b> for ${esc(r.p.n)} at ${r.it.t}</div>`).join('')}<button class="btn small accent" id="b-fit">Make it fit</button></div>`;
@@ -535,6 +546,7 @@ function renderDay() {
   $('#b-opt').onclick = () => { const r = optimizeDay(selDate, { fromNow: S.prefs.fromNow }); toast(r.changed ? `New order saves about ${r.saved} min` : 'Already the best order'); renderDay(); drawDay(); refineDay(selDate); };
   if ($('#b-now')) $('#b-now').onclick = () => { S.prefs.fromNow = !S.prefs.fromNow; save(); renderDay(); drawDay(); refineDay(selDate); };
   $('#b-add').onclick = () => showTab('places');
+  if ($('#b-test')) $('#b-test').onclick = () => openTest();
   if ($('#b-fit')) $('#b-fit').onclick = () => { const ch = makeFit(selDate); toast(ch.length ? `Skipped ${ch.join(', ')}` : 'Nothing flexible left to skip'); renderDay(); drawDay(); refineDay(selDate); };
   $('#b-reset').onclick = () => { if (!confirm('Reset this day to the original plan?')) return; const f = freshState(); S.days[selDate] = f.days[selDate]; save(); renderDay(); drawDay(); };
   for (const b of $$('.stop .body', el)) b.onclick = () => { const it = S.days[selDate].find((x) => x.uid === b.dataset.uid); selUid = it.uid; drawDay(); openPlace(it.p, { date: selDate, uid: it.uid }); };
@@ -643,7 +655,7 @@ function renderPlaces() {
     el.dataset.ready = 1;
   }
   const chips = [
-    ...Object.entries(CITY).map(([k, c]) => ({ k: 'c', v: k, label: c.name, color: c.hex })),
+    ...Object.entries(CITY).filter(([k]) => k !== 'buc' || TEST?.kind === 'here').map(([k, c]) => ({ k: 'c', v: k, label: c.name, color: c.hex })),
     ...Object.entries(CAT).map(([k, label]) => ({ k: 'cat', v: k, label })),
   ];
   $('#p-chips').innerHTML = chips.map((c) => `<button class="chip" data-k="${c.k}" data-v="${c.v}" aria-pressed="${pFilter[c.k] === c.v}">${c.color ? `<i style="--c:${c.color}"></i>` : ''}${c.label}</button>`).join('');
@@ -687,10 +699,12 @@ function openSettings() {
       <div><span>Offline maps</span><button class="btn small" id="s-off">Save map tiles for all places</button><div class="progress" hidden id="s-prog"><span></span></div><div class="b" id="s-offtxt" style="font-size:13px;color:var(--text-2);margin-top:6px"></div></div>
       <div><span>Assistant</span>${ai.key ? 'API key saved on this phone' : 'No API key yet'} <button class="btn small ghost" id="s-ai">Change</button></div>
       <div><span>Your edits</span><button class="btn small" id="s-exp">Export plan</button> <button class="btn small ghost" id="s-reset">Reset all edits</button></div>
+      <div><span>Test</span><button class="btn small" id="s-test">${TEST ? 'End the test' : 'Test the app before the trip'}</button></div>
       <div><span>App</span><button class="btn small" id="s-upd">Check for update</button> <button class="btn small ghost" id="s-lock">Lock</button></div>
     </div>`);
   for (const b of $$('[data-theme]', $('#detail'))) b.onclick = () => { S.prefs.theme = b.dataset.theme; save(); applyTheme(); openSettings(); };
   $('#s-off').onclick = saveOffline;
+  $('#s-test').onclick = () => { if (TEST) { closeCard(); endTest(); } else openTest(); };
   $('#s-ai').onclick = () => { closeCard(); showTab('ask'); renderAsk(true); };
   $('#s-exp').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' })); a.download = `trip-plan-${todayStr()}.json`; a.click(); };
   $('#s-reset').onclick = () => { if (confirm('Reset every day to the original plan?')) { S = freshState(); save(); closeCard(); selectDay(selDate, true); } };
@@ -728,6 +742,7 @@ const PAY = {
   gz: 'Pay: scan the metro code in Alipay at the gate, or buy a token from the machine. Bags go through an X-ray, allow a few minutes.',
   sz: 'Pay: scan the metro code in Alipay at the gate, or buy a token from the machine. Bags go through an X-ray, allow a few minutes.',
   hk: 'Pay: Octopus, or tap a contactless bank card at MTR gates. On the tram you get on at the back and pay at the front when you leave.',
+  buc: 'Pay: tap a contactless bank card at the gate.',
   ist: 'Pay: Istanbulkart at the gate. Every change of line is a new tap at a lower price.',
 };
 // Guangzhou and Shenzhen charge by distance: RMB 2 for 4 km, then +1 per 4, 6 and 8 km
@@ -786,7 +801,7 @@ function transitLines(o, layer, faded) {
 function showTransit(o) {
   closeCard(); layers.temp.clearLayers(); const mid = o.rides[0].from; const want = inMainland(mid.lat, mid.lon) ? 'cn' : 'int'; if (want !== mode) setMode(want, [mid.lat, mid.lon], 13);
   const pts = transitLines(o, layers.temp); if (visible > snaps().half) snapTo('half');
-  map.fitBounds(L.latLngBounds(pts), { paddingTopLeft: [32, 150], paddingBottomRight: [72, Math.min(visible, innerHeight * 0.5) + 24] });
+  map.fitBounds(L.latLngBounds(pts), { paddingTopLeft: [32, TEST ? 198 : 150], paddingBottomRight: [72, Math.min(visible, innerHeight * 0.5) + 24] });
 }
 
 function openLeg(date, uid) {
@@ -848,7 +863,7 @@ async function showRoad(prof, a, b) {
   const pts = r ? r.g.map(([x, y]) => disp(x, y)) : [disp(a.lat, a.lon), disp(b.lat, b.lon)];
   layers.temp.addLayer(L.polyline(pts, { color: '#fff', weight: 9, opacity: 0.9 })); layers.temp.addLayer(L.polyline(pts, { color: '#2a7be4', weight: 5, dashArray: r ? null : '2 8' }));
   if (visible > snaps().half) snapTo('half');
-  map.fitBounds(L.latLngBounds(pts), { paddingTopLeft: [32, 150], paddingBottomRight: [72, Math.min(visible, innerHeight * 0.5) + 24] });
+  map.fitBounds(L.latLngBounds(pts), { paddingTopLeft: [32, TEST ? 198 : 150], paddingBottomRight: [72, Math.min(visible, innerHeight * 0.5) + 24] });
   if (!r) toast('No road route offline, showing a straight line');
 }
 const DIRS = { left: 'left', right: 'right', 'slight left': 'slightly left', 'slight right': 'slightly right', 'sharp left': 'sharp left', 'sharp right': 'sharp right', straight: 'straight', uturn: 'a U-turn' };
@@ -980,6 +995,7 @@ const NEAR = [
   ['metro', 'Metro', ['station', 'subway entrance'], '地铁站', '#1d4ed8'],
 ];
 function cityAt(lat, lon) {
+  if (lon < 27.5) return 'buc';
   if (lon < 60) return 'ist';
   if (inPoly(lon, lat, HK_POLY)) return 'hk';
   if (lon > MO_BOX[0] && lon < MO_BOX[2] && lat > MO_BOX[1] && lat < MO_BOX[3]) return 'mo';
@@ -1044,7 +1060,7 @@ function renderAsk(forceSetup) { if (window.TL_ASSIST) window.TL_ASSIST.render($
 const API = {
   get data() { return DATA; }, get state() { return S; }, get me() { return me; }, get selDate() { return selDate; },
   transit: (a, b, m) => TR?.options(a, b, m) || [],
-  P, allPlaces, schedule, optimizeDay, makeFit, bestInsertIndex, estimateLeg, fetchRoute, km, fmtT, tmin, todayStr, nowMin, dateLabel, CITY, CAT,
+  P, allPlaces, schedule, optimizeDay, makeFit, bestInsertIndex, estimateLeg, fetchRoute, km, fmtT, tmin, todayStr, nowMin, now: clock, get test() { return TEST; }, dateLabel, CITY, CAT,
   save, newUid, freshState,
   refresh(date) { if (date) selDate = date; renderDays(); renderDay(); drawPins(); drawDay(); if (date) refineDay(date); },
   focusPlace(id) { const p = P(id); if (p) flyToWgs(p.lat, p.lon, 16); },
@@ -1053,17 +1069,116 @@ const API = {
   goUrl,
 };
 
+/* ---------------- test modes ---------------- */
+// 'here': a practice day around the user, real GPS and real clock. 'trip': the dot and the clock are moved to a trip day.
+// Both work on a copy of the plan (tm.test), so the real plan (tm.state) is never touched.
+let TRIP = null, moving = false;
+function testData() {
+  TRIP = TRIP || { days: DATA.days, places: DATA.places };
+  const on = TEST?.kind === 'here';
+  DATA.days = on ? [TEST.day, ...TRIP.days] : TRIP.days;
+  DATA.places = on ? { ...TRIP.places, ...DATA.practice.places, b_start: TEST.start } : TRIP.places;
+}
+function openTest() {
+  let date = selDate; const home = todayStr() < DATA.days[0].date && DATA.practice;
+  openCard(`<h3>Test the app</h3><div class="sub">Tests use a copy. Your real plan stays as it is.</div>
+    ${home ? `<div class="test-opt"><h4>Practice day in Bucharest</h4><p>Six short stops with your real location, the real metro and a pretend booking. Go out and follow it.</p><button class="btn accent" id="t-here">Start from where I am</button></div>` : ''}
+    <div class="test-opt"><h4>Pretend to be on the trip</h4><p>The clock and your blue dot move to the day you pick. Next stop takes you through it.</p>
+      <div class="chips" id="t-days">${DATA.days.map((d) => `<button class="chip" data-d="${d.date}" aria-pressed="${d.date === date}"><i style="--c:${CITY[d.city].hex}"></i>${dateLabel(d.date)}</button>`).join('')}</div><button class="btn accent" id="t-trip">Start this day</button></div>`);
+  if (home) $('#t-here').onclick = startHere;
+  for (const b of $$('#t-days .chip')) b.onclick = () => { date = b.dataset.d; for (const x of $$('#t-days .chip')) x.setAttribute('aria-pressed', x === b); };
+  $('#t-trip').onclick = () => startTrip(date);
+}
+const copyState = () => { const s = JSON.parse(JSON.stringify(S)); s.prefs.fromNow = true; return s; };
+function startHere() {
+  const q = DATA.practice, m0 = nowMin(), pos = gps || { lat: 44.4353, lon: 26.1025 };
+  if (!gps) toast('No location yet. Starting at University Square');
+  const start = { n: gps ? 'Your starting point' : 'University Square', c: 'buc', cat: 'stay', lat: pos.lat, lon: pos.lon, note: 'Where the practice day began.' };
+  const items = [{ p: 'b_start', t: fmtT(m0), d: 0, x: 'Start' }, ...q.items.map(({ in: after, ...it }) => {
+    if (after == null) return it;
+    const t = Math.ceil((m0 + after) / 15) * 15; if (t < 1380) return { ...it, t: fmtT(t) }; const { f, ...rest } = it; return rest;   // too late in the evening for a booking
+  })];
+  const date = todayStr(), st = copyState(); st.days[date] = items.map((it, i) => ({ ...it, uid: `${date}-${i}` }));
+  TEST = { kind: 'here', date, off: 0, real: Date.now(), day: { date, tz: 2, city: 'buc', title: q.title, items }, start, state: st };
+  beginTest();
+}
+function startTrip(date) {
+  const st = copyState(); for (const it of st.days[date]) delete it.done;
+  const a = st.days[date].find((it) => !it.skip), p = P(a.p), at = new Date(`${date}T${a.t || '09:00'}:00`);
+  TEST = { kind: 'trip', date, off: at.getTime() - Date.now(), real: Date.now(), pos: { lat: p.lat, lon: p.lon }, state: st };
+  beginTest();
+}
+function beginTest() {
+  testData(); S = TEST.state; me = TEST.kind === 'trip' ? { ...TEST.pos, acc: 15, t: Date.now() } : gps;
+  save(); closeCard(); follow = false; $('#btn-locate').classList.remove('on'); layers.temp.clearLayers(); drawMe(); drawTestBar(); selectDay(TEST.date, true); snapTo('half');
+}
+function endTest() {
+  if (!TEST) return; const { theme } = S.prefs, todo = S.todo;
+  TEST = null; LS.del('tm.test'); testData(); S = loadState(); S.prefs.theme = theme; S.todo = todo; save();
+  me = gps; follow = false; layers.temp.clearLayers(); drawMe(); drawTestBar();
+  const t = todayStr(); selectDay(dayObj(t) ? t : DATA.days[0].date, true); toast('Test ended. Your real plan is unchanged');
+}
+function drawTestBar() {
+  const el = $('#testbar'); el.hidden = !TEST; document.body.classList.toggle('testing', !!TEST); if (!TEST) { el.innerHTML = ''; return; }
+  if (!el.firstChild) {
+    el.innerHTML = `<span class="tb-t"></span>${TEST.kind === 'trip' ? '<button class="btn small accent" id="tb-next">Next stop</button><button class="btn small" id="tb-late">+30 min</button>' : ''}<button class="btn small" id="tb-end">End</button>`;
+    $('#tb-end').onclick = () => { if (!moving) endTest(); };
+    if ($('#tb-next')) { $('#tb-next').onclick = nextStop; $('#tb-late').onclick = () => { if (moving) return; TEST.off += 30 * 60e3; afterMove(); }; }
+  }
+  $('.tb-t', el).innerHTML = TEST.kind === 'trip' ? `<b>${fmtT(nowMin())}</b> ${dateLabel(todayStr())}` : '<b>Practice day</b>';
+}
+function setClock(m) { TEST.off += (m - nowMin()) * 60e3; }
+function afterMove() { save(); drawTestBar(); renderDays(); renderDay(); drawDay(); drawMe(); refineDay(selDate); $('#pane-day .now-row')?.scrollIntoView({ block: 'center' }); }
+// the way between two points as drawn on the map: metro stops, the road, or a straight line
+function legPath(r, from) {
+  if (r.leg?.plan) return r.leg.plan.legs.flatMap((l) => (l.k === 'ride' ? l.stops : [l.a, l.b]).filter(Boolean).map((s) => [s.lat, s.lon]));
+  const prof = r.leg?.mode === 'walk' ? 'foot' : r.leg?.mode === 'taxi' ? 'car' : null;
+  return (prof && routeCache.get(legKey(prof, from, r.p))?.g) || [[from.lat, from.lon], [r.p.lat, r.p.lon]];
+}
+async function nextStop() {
+  if (moving || !TEST) return;
+  if (selDate !== TEST.date) selectDay(TEST.date, false);
+  if (TEST.at) { const it = S.days[TEST.date].find((x) => x.uid === TEST.at); if (it) it.done = true; if (TEST.leave > nowMin()) setClock(TEST.leave); TEST.at = null; }   // finish the stop we are at
+  const r = schedule(TEST.date, { fromNow: true }).rows.find((x) => x.isNow);
+  if (!r) { afterMove(); toast('End of the day. End the test, or pick another day'); return; }
+  const from = { ...me }, path = legPath(r, from), t0 = nowMin(), t1 = Math.max(t0, r.start), end = r.end, uid = r.it.uid;
+  moving = true; $('#tb-next').disabled = true;
+  try {
+    if (km(from, r.p) > 0.03) {
+      fitWgs([from, r.p]); if (visible > snaps().half) snapTo('half');
+      const len = [0]; for (let i = 1; i < path.length; i++) len.push(len[i - 1] + km({ lat: path[i - 1][0], lon: path[i - 1][1] }, { lat: path[i][0], lon: path[i][1] }));
+      const total = len[len.length - 1] || 1, ms = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 2600; await new Promise((ok) => setTimeout(ok, ms ? 450 : 0));
+      const s0 = performance.now(), base = TEST.off;
+      await new Promise((ok) => { const step = () => {
+        const f = ms ? Math.min(1, (performance.now() - s0) / ms) : 1, want = f * total; let i = 1; while (i < len.length - 1 && len[i] < want) i++;
+        const g = Math.min(1, Math.max(0, (want - len[i - 1]) / ((len[i] - len[i - 1]) || 1)));
+        me = { lat: path[i - 1][0] + (path[i][0] - path[i - 1][0]) * g, lon: path[i - 1][1] + (path[i][1] - path[i - 1][1]) * g, acc: 15, t: Date.now() };
+        TEST.off = base + (t1 - t0) * 60e3 * f; drawMe(); drawTestBar(); if (f < 1) setTimeout(step, 33); else ok();
+      }; step(); });
+    }
+    me = { lat: r.p.lat, lon: r.p.lon, acc: 15, t: Date.now() }; TEST.pos = { lat: r.p.lat, lon: r.p.lon }; if (t1 > nowMin()) setClock(t1); TEST.at = uid; TEST.leave = end;
+  } finally { moving = false; if ($('#tb-next')) $('#tb-next').disabled = false; }
+  afterMove(); toast(`${fmtT(t1)}, at ${r.p.n}`);
+}
+// after a reload, carry on with a running test unless it is stale
+function resumeTest() {
+  const t = LS.get('tm.test', null); if (!t) return;
+  TEST = t; if (!t.state || Date.now() - t.real > 6 * 3600e3 || (t.kind === 'here' && t.date !== todayStr())) { TEST = null; LS.del('tm.test'); return; }
+  testData(); S = TEST.state; me = t.kind === 'trip' ? { ...t.pos, acc: 15, t: Date.now() } : gps;
+}
+
 /* ---------------- boot ---------------- */
 async function boot() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   DATA = await unlock(); TR = createTransit(DATA.metro);
   S = loadState(); save(); applyTheme();
-  me = LS.get('tm.me', null); if (me && Date.now() - me.t > 6 * 3600e3) me = null;
+  gps = LS.get('tm.me', null); if (gps && Date.now() - gps.t > 6 * 3600e3) gps = null;
+  me = gps; resumeTest();
   initMap(); initSheet();
   const t = todayStr();
   const first = DATA.days[0].date, last = DATA.days[DATA.days.length - 1].date;
-  const start = DATA.days.find((d) => d.date === t) ? t : t < first ? first : last;
-  selectDay(start, true);
+  const start = TEST ? TEST.date : DATA.days.find((d) => d.date === t) ? t : t < first ? first : last;
+  drawTestBar(); selectDay(start, true);
   startGeo();
   for (const b of $$('.tabs button')) b.onclick = () => showTab(b.dataset.tab);
   $('#overlay').onclick = closeCard;
@@ -1076,7 +1191,7 @@ async function boot() {
     if (follow) flyToWgs(me.lat, me.lon, 16);
   };
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeCard(); $('#driver').hidden = true; } });
-  setInterval(() => { if (selDate === todayStr() && S.prefs.fromNow) { renderDay(); drawDay(); } }, 60000);
+  setInterval(() => { if (moving) return; drawTestBar(); if (selDate === todayStr() && S.prefs.fromNow) { renderDay(); drawDay(); } }, 60000);
 }
 boot();
 window.TL = API;

@@ -321,3 +321,18 @@ a.btn.accent { color: #fff; }
 .todo .b { font-size: 13px; color: var(--text-2); margin-top: 2px; overflow-wrap: anywhere; }
 .todo .late { color: var(--bad); }
 .todo.done .a { color: var(--text-3); text-decoration: line-through; }
+
+/* test mode */
+.testbar { position: fixed; top: calc(var(--safe-t) + 130px); left: 8px; right: 8px; min-height: 44px; z-index: 498; display: flex; align-items: center; gap: 6px; padding: 6px 6px 6px 14px; border-radius: 14px; background: var(--text); color: var(--surface); box-shadow: var(--shadow); font-size: 14px; }
+.testbar[hidden] { display: none; }
+.testbar .tb-t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.testbar b { font-weight: 600; font-variant-numeric: tabular-nums; margin-right: 4px; }
+.testbar .btn.small { height: 34px; flex: none; }
+.testbar .btn.small:not(.accent) { background: transparent; color: inherit; border-color: currentColor; }
+.testbar .btn:disabled { opacity: .5; }
+.test-opt { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); display: grid; gap: 10px; justify-items: start; }
+.test-opt h4 { margin: 0; font-size: 16px; font-weight: 600; }
+.test-opt p { margin: 0; font-size: 14px; color: var(--text-2); }
+.test-opt .chips { flex-wrap: wrap; }
+@media (min-width: 900px) { .testbar { right: auto; width: 420px; } }
+body.testing .toast { top: calc(var(--safe-t) + 184px); }

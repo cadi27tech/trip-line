@@ -76,11 +76,12 @@ async function runTool(A, name, x, edits) {
   const dayOk = (d) => { if (!S.days[d]) throw new Error(`no plan for ${d}; trip days are ${Object.keys(S.days).join(', ')}`); };
   switch (name) {
     case 'get_context': {
-      const now = new Date(); const today = A.todayStr();
+      const now = A.now(); const today = A.todayStr();
       const date = S.days[today] ? today : A.selDate;
       const me = A.me;
       const near = me ? Object.entries(A.allPlaces()).map(([id, p]) => ({ id, name: p.n, city: p.c, km: +A.km(me, p).toFixed(2) })).sort((a, b) => a.km - b.km).slice(0, 8) : [];
-      return { local_time: now.toLocaleString('en-GB', { hour12: false }), utc_offset_min: -now.getTimezoneOffset(), today, trip_day: !!S.days[today], selected_day: A.selDate,
+      const test = A.test && (A.test.kind === 'trip' ? 'The user is testing the app at home before the trip. Clock and location are simulated: answer as if they were real.' : 'The user is testing the app with a practice day in Bucharest, with real location and time. The booking on it is pretend.');
+      return { ...(test ? { test_mode: test } : {}), local_time: now.toLocaleString('en-GB', { hour12: false }), utc_offset_min: -now.getTimezoneOffset(), today, trip_day: !!S.days[today], selected_day: A.selDate,
         location: me ? { lat: +me.lat.toFixed(5), lon: +me.lon.toFixed(5), accuracy_m: Math.round(me.acc || 0), age_s: Math.round((Date.now() - me.t) / 1000) } : 'unknown (no GPS fix yet)',
         nearest_saved_places: near, plan_date: date, plan_from_now: S.prefs.fromNow, plan: dayRows(A, date) };
     }
