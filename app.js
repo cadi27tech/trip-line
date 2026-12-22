@@ -326,7 +326,8 @@ function initMap() {
   layers.temp = L.layerGroup().addTo(map);
   layers.near = L.layerGroup().addTo(map);
   map.on('moveend', checkMode);
-  map.on('zoomend', drawPins);
+  map.attributionControl.setPrefix(false).setPosition('bottomleft');
+  map.on('zoomend', () => { drawPins(); placeStops(); });
   map.on('dragstart', () => { looked = true; NAV?.onDrag(); if (follow) { follow = false; $('#btn-locate').classList.remove('on'); } });
 }
 function setMode(m, centerWgs, zoom) {
@@ -344,16 +345,16 @@ function flyToWgs(lat, lon, z, lift = 0) {      // lift: keep the point above a 
   const zoom = z ?? Math.max(map.getZoom(), 16); const pt = map.project(disp(lat, lon), zoom).add([0, innerHeight * lift]);
   map.flyTo(map.unproject(pt, zoom), zoom, { duration: 0.6 });
 }
-function fitWgs(points, pad = true) {
+function fitWgs(points, pad = true, maxZoom = 16) {
   if (!points.length) return;
   const midLat = points.reduce((s, p) => s + p.lat, 0) / points.length, midLon = points.reduce((s, p) => s + p.lon, 0) / points.length;
   const want = inMainland(midLat, midLon) ? 'cn' : 'int';
   if (want !== mode) setMode(want, [midLat, midLon], 13);
   const b = L.latLngBounds(points.map((p) => disp(p.lat, p.lon)));
-  const peek = currentVisible();
-  map.fitBounds(b, { paddingTopLeft: [24, TEST ? 196 : 148], paddingBottomRight: [64, (pad ? Math.min(peek, innerHeight * 0.55) : 0) + 24], maxZoom: 16, animate: true });
+  layout(); const side = wide();
+  map.fitBounds(b, { paddingTopLeft: side ? [468, 32] : [28, topB + 24], paddingBottomRight: [76, (pad && !side ? Math.min(visible, snaps().half) : 0) + 28], maxZoom, animate: true });
 }
-function markerIcon(n, color, cls = '') { return L.divIcon({ className: '', html: `<div class="mk ${cls}" style="--mc:${color}">${n}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }); }
+function markerIcon(n, color, cls = '', up = 0) { return L.divIcon({ className: '', html: `<div class="mk ${cls}" style="--mc:${color}">${n}</div>`, iconSize: [26, 26], iconAnchor: [13, 13 + up] }); }
 
 function drawPins() {
   layers.pins.clearLayers();
@@ -372,7 +373,7 @@ function dayGroups(rows) {
   return groups.filter((g) => g.length);
 }
 function drawDay() {
-  layers.route.clearLayers(); layers.stops.clearLayers();
+  layers.route.clearLayers(); marks = []; placeStops();
   if (!selDate) return;
   const d = dayObj(selDate);
   const { rows } = schedule(selDate, { fromNow: S.prefs.fromNow });
@@ -397,12 +398,28 @@ function drawDay() {
     const label = seen.has(key) ? `${seen.get(key)}` : `${n}`;
     if (!seen.has(key)) seen.set(key, n);
     const cls = [r.it.f ? 'fixed' : '', r.it.done ? 'done' : '', r.it.uid === selUid ? 'sel' : '', r.p.approx ? 'approx' : ''].join(' ');
-    const m = L.marker(disp(r.p.lat, r.p.lon), { icon: markerIcon(label, color, cls), zIndexOffset: r.it.uid === selUid ? 1000 : n, title: r.p.n });
-    m.on('click', () => openPlace(r.it.p, { date: selDate, uid: r.it.uid }));
-    layers.stops.addLayer(m);
-    prev = r.p;
+    marks.push({ r, n, label, color, cls, sel: r.it.uid === selUid }); prev = r.p;
   }
-  void d;
+  void d; placeStops();
+}
+let marks = [], atMe = '';
+// a stop right under the blue dot is drawn just above it, so both stay readable
+function onMe(p) { return !!me && !!map && !!mode && map.project(disp(p.lat, p.lon), map.getZoom()).distanceTo(map.project(disp(me.lat, me.lon), map.getZoom())) < 22; }
+const meKey = () => marks.filter((m) => onMe(m.r.p)).map((m) => m.n).join();
+// stops closer than a marker's width share one marker with a count. Tapping it zooms in until they separate
+function placeStops() {
+  layers.stops.clearLayers(); if (!marks.length || !mode) return; atMe = meKey();
+  const z = map.getZoom(), groups = [];
+  for (const m of [...marks].sort((a, b) => b.sel - a.sel)) {
+    const pt = map.project(disp(m.r.p.lat, m.r.p.lon), z);
+    const g = groups.find((x) => x.list[0].r.it.p === m.r.it.p || (z < 18 && x.pt.distanceTo(pt) < 36)); if (g) g.list.push(m); else groups.push({ pt, list: [m] });
+  }
+  for (const { list } of groups) {
+    const m = list[0], more = new Set(list.map((x) => x.r.it.p)).size - 1, open = () => openPlace(m.r.it.p, { date: selDate, uid: m.r.it.uid });
+    const mk = L.marker(disp(m.r.p.lat, m.r.p.lon), { icon: markerIcon(m.label + (more ? `<span class="more">+${more}</span>` : ''), m.color, m.cls, onMe(m.r.p) ? 25 : 0), zIndexOffset: m.sel ? 1000 : m.n, title: more ? `${m.r.p.n} and ${more} more` : m.r.p.n });
+    mk.on('click', more ? () => { if (visible > snaps().half) snapTo('half'); fitWgs(list.map((x) => x.r.p), true, 18); } : open);
+    layers.stops.addLayer(mk);
+  }
 }
 function fitDay() {
   const { rows } = schedule(selDate, { fromNow: S.prefs.fromNow });
@@ -414,7 +431,7 @@ function fitDay() {
   fitWgs(pts);
 }
 function drawMe() {
-  layers.me.clearLayers();
+  layers.me.clearLayers(); if (marks.length && atMe !== meKey()) placeStops();
   if (!me) return;
   const pos = disp(me.lat, me.lon);
   if (me.acc && me.acc < 2000) layers.me.addLayer(L.circle(pos, { radius: me.acc, color: '#2a7be4', weight: 1, opacity: 0.4, fillOpacity: 0.08, interactive: false }));
@@ -442,20 +459,31 @@ let meT = 0; function throttleMe() { const t = Date.now(); if (t - meT > 300) { 
 
 /* ---------------- sheet ---------------- */
 const sheet = () => $('#sheet');
-let visible = 176;
-function sheetH() { return sheet().getBoundingClientRect().height; }
-function snaps() { const H = sheetH(); return { peek: Math.min(176, H), half: Math.round(Math.min(H, innerHeight * 0.52)), full: H }; }
-function currentVisible() { return visible; }
+let visible = 176, at = 'peek', topB = 122, dragging = false;
+const wide = () => innerWidth >= 760;
+function sheetH() { return sheet().offsetHeight; }
+// half leaves at least 170 px of map between the bars and the panel
+function snaps() { const H = sheetH(); return { peek: Math.min(176, H), half: Math.round(Math.min(H, Math.max(260, Math.min(innerHeight * 0.52, innerHeight - topB - 170)))), full: H }; }
+// measure the bars and panels, so nothing depends on a guessed height (text size, screen size and safe areas differ per phone)
+function layout() {
+  const css = document.documentElement.style, cl = document.body.classList, bottom = (s) => Math.round($(s).getBoundingClientRect().bottom);
+  const px = (k, v) => { v = `${v}px`; if (css.getPropertyValue(k) !== v) css.setProperty(k, v); };
+  px('--day-b', bottom('.topbar')); const nav = cl.contains('naving'), rt = cl.contains('routing');
+  topB = bottom(nav ? '#nv-top' : rt ? '#rt-top' : '#top'); px('--top-b', topB);
+  const peek = Math.min(visible, snaps().half); px('--peek', peek); px('--low', nav ? $('#nv-bot').offsetHeight : rt ? $('#rt').offsetHeight : peek);
+  const top = bottom('#top'), gap = innerHeight - peek - top;
+  cl.toggle('sheet-full', innerHeight - visible < top + 4); cl.toggle('tight', !wide() && gap < 128); cl.toggle('shut', !wide() && !nav && !rt && gap < 28);
+}
+function relayout() { layout(); if (!dragging) setVisible(snaps()[at], visible === snaps()[at]); }
 function setVisible(v, animate = true) {
   const H = sheetH(); visible = Math.max(96, Math.min(H, v));
   sheet().classList.toggle('dragging', !animate);
   sheet().style.transform = `translateY(${H - visible}px)`;
-  document.documentElement.style.setProperty('--peek', `${Math.min(visible, snaps().half)}px`);
-  document.body.classList.toggle('sheet-full', visible > snaps().half + 20);
+  layout();
 }
-function snapTo(name) { setVisible(snaps()[name]); }
+function snapTo(name) { at = name; setVisible(snaps()[name]); }
 function initSheet() {
-  let y0 = 0, v0 = 0, t0 = 0, dragging = false;
+  let y0 = 0, v0 = 0, t0 = 0;
   const start = (e) => { dragging = true; y0 = e.clientY; v0 = visible; t0 = performance.now(); sheet().classList.add('dragging'); e.target.setPointerCapture?.(e.pointerId); };
   const move = (e) => { if (!dragging) return; setVisible(v0 + (y0 - e.clientY), false); };
   const end = (e) => {
@@ -467,12 +495,13 @@ function initSheet() {
     if (vel > 0.5) target = order.find((x) => x > v0 + 10) ?? s.full;
     else if (vel < -0.5) target = [...order].reverse().find((x) => x < v0 - 10) ?? s.peek;
     else target = order.reduce((a, b) => (Math.abs(b - visible) < Math.abs(a - visible) ? b : a));
-    setVisible(target);
+    at = Object.keys(s).find((k) => s[k] === target) || 'half'; setVisible(target);
   };
   for (const el of [$('#grip'), $('.tabs')]) { el.addEventListener('pointerdown', start); }
   window.addEventListener('pointermove', move); window.addEventListener('pointerup', end); window.addEventListener('pointercancel', end);
-  window.addEventListener('resize', () => setVisible(visible, false));
-  setVisible(176, false);
+  window.addEventListener('resize', relayout); const ro = new ResizeObserver(relayout); for (const s of ['.topbar', '#top', '#rt-top', '#rt', '#nv-top', '#nv-bot']) ro.observe($(s));
+  sheet().addEventListener('focusin', (e) => { if (e.target.matches('input[type="search"], input[type="text"], input:not([type]), textarea')) snapTo('full'); });   // the keyboard takes half the screen
+  relayout();
 }
 function showTab(name) {
   for (const b of $$('.tabs button')) b.setAttribute('aria-selected', String(b.dataset.tab === name));
@@ -518,6 +547,11 @@ function goUrl(p, legMode) {
   const dest = p.approx ? encodeURIComponent(`${p.n}, ${CITY[p.c].name}`) : `${p.lat},${p.lon}`;
   return `https://www.google.com/maps/dir/?api=1&destination=${dest}&travelmode=${tm}`;
 }
+// larger phone text needs a wider time column, or the times run into the route line
+function fitTimes(el) {
+  el.style.setProperty('--tcol', '48px'); const w = Math.max(...$$('.stop .time, .now-row > span:first-child', el).map((x) => x.scrollWidth), 0);
+  if (w > 48) el.style.setProperty('--tcol', `${w + 6}px`);
+}
 function renderDay() {
   const el = $('#pane-day'); const d = dayObj(selDate);
   const { rows } = schedule(selDate, { fromNow: S.prefs.fromNow });
@@ -546,7 +580,7 @@ function renderDay() {
     html += stopHtml(r, n, i === rows.length - 1);
   });
   html += '</div>';
-  el.innerHTML = html;
+  el.innerHTML = html; fitTimes(el);
   $('#b-opt').onclick = () => { const r = optimizeDay(selDate, { fromNow: S.prefs.fromNow }); toast(r.changed ? `New order saves about ${r.saved} min` : 'Already the best order'); renderDay(); drawDay(); refineDay(selDate); };
   if ($('#b-now')) $('#b-now').onclick = () => { S.prefs.fromNow = !S.prefs.fromNow; save(); renderDay(); drawDay(); refineDay(selDate); };
   $('#b-add').onclick = () => showTab('places');
@@ -1070,12 +1104,13 @@ function endTest() {
   const t = todayStr(); selectDay(dayObj(t) ? t : DATA.days[0].date, true); toast('Test ended. Your real plan is unchanged');
 }
 function drawTestBar() {
-  const el = $('#testbar'); el.hidden = !TEST; document.body.classList.toggle('testing', !!TEST); if (!TEST) { el.innerHTML = ''; return; }
+  const el = $('#testbar'); el.hidden = !TEST; document.body.classList.toggle('testing', !!TEST); if (!TEST) { el.innerHTML = ''; if (map) layout(); return; }
   if (!el.firstChild) {
     el.innerHTML = `<span class="tb-t"></span>${TEST.kind === 'trip' ? '<button class="btn small accent" id="tb-next">Next stop</button><button class="btn small" id="tb-late">+30 min</button>' : ''}<button class="btn small" id="tb-end">End</button>`;
     $('#tb-end').onclick = () => { if (!moving) endTest(); };
     if ($('#tb-next')) { $('#tb-next').onclick = nextStop; $('#tb-late').onclick = () => { if (moving) return; TEST.off += 30 * 60e3; afterMove(); }; }
   }
+  layout();
   $('.tb-t', el).innerHTML = TEST.kind === 'trip' ? `<b>${fmtT(nowMin())}</b> ${dateLabel(todayStr())}` : '<b>Practice day</b>';
 }
 function setClock(m) { TEST.off += (m - nowMin()) * 60e3; }
