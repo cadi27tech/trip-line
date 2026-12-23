@@ -1192,6 +1192,11 @@ const API = {
   focusDay(date) { selectDay(date, true); },
   setState(s) { S = s; save(); },
   goUrl,
+  // Claude is not offered in mainland China, Hong Kong or Macau: where the phone really is, by GPS, else by its time zone
+  get noAsk() {
+    const z = Intl.DateTimeFormat().resolvedOptions().timeZone, c = me && TEST?.kind !== 'trip' ? (inMainland(me.lat, me.lon) ? 'cn' : cityAt(me.lat, me.lon)) : { 'Asia/Shanghai': 'cn', 'Asia/Urumqi': 'cn', 'Asia/Hong_Kong': 'hk', 'Asia/Macau': 'mo' }[z];
+    return { cn: 'mainland China', hk: 'Hong Kong', mo: 'Macau' }[c] || '';
+  },
 };
 
 /* ---------------- test modes ---------------- */

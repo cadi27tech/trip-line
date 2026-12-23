@@ -1,4 +1,4 @@
-const VERSION = 'tl-v8';
+const VERSION = 'tl-v9';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'assistant.js', 'transit.js', 'nav.js', 'data.enc', 'manifest.webmanifest', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/anthropic.mjs', 'fonts/schibsted.woff2', 'icons/icon-192.png', 'icons/icon-512.png'];
 const TILE_HOSTS = /(\.is\.autonavi\.com|^tile\.openstreetmap\.org)$/;
 const ROUTE_HOST = 'routing.openstreetmap.de';

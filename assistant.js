@@ -158,6 +158,10 @@ function md(s) {
 let root, A;
 export function render(el, api, forceSetup) {
   root = el; A = api;
+  if (A.noAsk && !forceSetup) {
+    el.innerHTML = `<div class="ask-empty"><div><b>Ask is off in ${A.noAsk}</b></div><div>Claude is not offered in mainland China, Hong Kong or Macau. It works again in Istanbul and at home.</div><div>Your plan, map, tickets and metro directions still work here. To move, skip or add stops, use Change on the day.</div></div>`;
+    return;
+  }
   const ai = LS.get('tm.ai', {});
   if (!ai.key || forceSetup) return renderSetup(ai);
   el.innerHTML = `<div class="ask-log" id="ask-log"></div>
@@ -173,7 +177,7 @@ function renderSetup(ai) {
     <input id="ai-key" type="password" placeholder="sk-ant-..." value="${esc(ai.key || '')}" autocomplete="off">
     <input id="ai-base" type="url" placeholder="API address" value="${esc(ai.base || 'https://api.anthropic.com')}">
     <input id="ai-model" type="text" placeholder="Model" value="${esc(ai.model || DEFAULT_MODEL)}">
-    <p>Inside mainland China and Hong Kong the API can refuse connections from local addresses. If messages fail there, use an eSIM that routes through Singapore or Europe, or put a proxy address above.</p>
+    <p>Ask works in Romania and Turkey. Claude is not offered in mainland China, Hong Kong or Macau, so Ask is off there. Plan changes, directions and tickets work without it.</p>
     <button class="btn primary" id="ai-save">Save</button>
     <button class="btn ghost" id="ai-new">Start a new conversation</button></div>`;
   $('#ai-save').onclick = () => { LS.set('tm.ai', { key: $('#ai-key').value.trim(), base: $('#ai-base').value.trim() || 'https://api.anthropic.com', model: $('#ai-model').value.trim() || DEFAULT_MODEL }); render(root, A); };
@@ -231,6 +235,7 @@ function params(model) {
 
 async function send() {
   if (busy) return;
+  if (A.noAsk) return render(root, A);
   const inp = $('#ask-in'); const text = inp.value.trim(); if (!text) return;
   inp.value = ''; inp.style.height = 'auto';
   busy = true;
@@ -285,7 +290,7 @@ async function send() {
     const st = err?.status; const m = String(err?.message || err);
     let hint = '';
     if (st === 401) hint = ' Check the API key in assistant settings.';
-    else if (st === 403) hint = ' The API may be refusing this network. Try another connection or a proxy address in assistant settings.';
+    else if (st === 403) hint = ' Claude is not available from here. The map and plan still work.';
     else if (st === 429) hint = ' Rate limit, wait a minute.';
     else if (!navigator.onLine || /fetch|network/i.test(m)) hint = ' No connection right now. The map and plan still work offline.';
     chat.view.push({ role: 'act', text: `Request failed${st ? ` (${st})` : ''}.${hint}` });
