@@ -872,7 +872,7 @@ function renderWallet() {
     const done = S.todo?.[t.id], late = !done && t.by < todayStr();
     return `<div class="todo ${done ? 'done' : ''}"><button class="chk" data-t="${t.id}" aria-pressed="${!!done}" aria-label="${done ? 'Mark not done' : 'Mark done'}: ${esc(t.x)}"><svg><use href="#i-check"/></svg></button><div><div class="a">${esc(t.x)}</div>${t.s ? `<div class="b">${esc(t.s)}</div>` : ''}${t.u ? `<a class="b get" href="https://play.google.com/store/apps/details?id=${esc(t.u)}" target="_blank" rel="noopener">Open in Google Play</a>` : `<div class="b ${late ? 'late' : ''}">${late ? 'Was due' : 'By'} ${dateLabel(t.by)}</div>`}</div></div>`;
   }).join('');
-  el.innerHTML = `${tickets}<div class="section-h" id="w-todo">To do, ${left(jobs)} left</div>${rows(jobs)}<div class="section-h">Apps to install, ${left(apps)} left</div>${rows(apps)}<div class="section-h">Train</div>${grp('t')}<div class="section-h">Flights</div>${grp('f')}<div class="section-h">Hotels</div>${grp('h')}<div class="section-h">Reservations</div>${grp('r')}`;
+  el.innerHTML = `${tickets}<div class="section-h" id="w-todo">To do, ${left(jobs)} left</div>${rows(jobs)}<div class="section-h">Apps to install, ${left(apps)} left</div>${rows(apps)}<div class="section-h">Train</div>${grp('t')}<div class="section-h">Flights</div>${grp('f')}<div class="section-h">Hotels</div>${grp('h')}<div class="section-h">Reservations</div>${grp('r')}<div class="section-h">Money and costs</div>${grp('m')}`;
   for (const b of $$('.todo .chk', el)) b.onclick = () => { S.todo = { ...S.todo, [b.dataset.t]: !S.todo?.[b.dataset.t] }; save(); renderWallet(); };
 }
 
