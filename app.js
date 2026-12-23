@@ -312,7 +312,8 @@ function pumpRoutes() {
   while (routeBusy < 1 && routeQueue.length) {
     const job = routeQueue.shift(); routeBusy++;
     const base = job.profile === 'foot' ? 'https://routing.openstreetmap.de/routed-foot/route/v1/foot/' : 'https://routing.openstreetmap.de/routed-car/route/v1/driving/';
-    fetch(`${base}${job.a.lon},${job.a.lat};${job.b.lon},${job.b.lat}?overview=full&geometries=geojson`)
+    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 12000);
+    fetch(`${base}${job.a.lon},${job.a.lat};${job.b.lon},${job.b.lat}?overview=full&geometries=geojson`, { signal: ctl.signal })
       .then((r) => { if (r.status === 429) { job.tries = (job.tries || 0) + 1; if (job.tries < 3) { setTimeout(() => { routeQueue.unshift(job); pumpRoutes(); }, 4000 * job.tries); return { retry: 1 }; } return {}; } return r.json(); })
       .then((j) => {
         if (j?.retry) return 'retry';
@@ -322,7 +323,7 @@ function pumpRoutes() {
         routeCache.set(job.key, v); persistRoutes(); return v;
       })
       .catch(() => null)
-      .then((v) => { if (v === 'retry') { routeBusy--; return; } setTimeout(() => { routeBusy--; job.resolve(v); pumpRoutes(); }, 1100); });
+      .then((v) => { clearTimeout(tm); if (v === 'retry') { routeBusy--; return; } setTimeout(() => { routeBusy--; job.resolve(v); pumpRoutes(); }, 1100); });
   }
 }
 let refineTimer = null;
@@ -584,7 +585,7 @@ function showTab(name) {
 }
 
 /* ---------------- toast ---------------- */
-let toastT; function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2600); }
+let updAsked = false; let toastT; function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2600); }
 
 /* ---------------- days bar ---------------- */
 function renderDays() {
@@ -617,9 +618,9 @@ function tripHtml() {
   const t = todayStr(), days = DATA.days.filter((d) => d.city !== 'buc'), first = days[0].date, last = days[days.length - 1].date;
   const gap = Math.round((new Date(`${first}T12:00`) - new Date(`${t}T12:00`)) / 864e5), idx = days.findIndex((d) => d.date === t);
   const head = gap > 0 ? `${gap} day${gap > 1 ? 's' : ''} to go` : idx >= 0 ? `Day ${idx + 1} of ${days.length}` : 'Trip finished';
-  const todo = [...(DATA.todo || [])].filter((x) => !S.todo?.[x.id]).sort((a, b) => a.by.localeCompare(b.by));
+  const open = (DATA.todo || []).filter((x) => !S.todo?.[x.id]).sort((a, b) => a.by.localeCompare(b.by)), todo = open.filter((x) => x.g !== 'app'), napp = open.length - todo.length;
   let html = `<div class="peek-end"><div class="day-head"><div><h2>${head}</h2><div class="sub">${dateLabel(first)} to ${dateLabel(last)}. Tap a day to open it</div></div></div>
-    ${todo.length && t <= last ? `<button class="todo-next" id="b-todo"><span><b>${todo.length} thing${todo.length > 1 ? 's' : ''} still to do</b><small>${todo[0].by < t ? 'Overdue' : `By ${dateLabel(todo[0].by)}`}: ${esc(todo[0].x)}</small></span><svg><use href="#i-down"/></svg></button>` : ''}</div>`;
+    ${todo.length && t <= last ? `<button class="todo-next" id="b-todo"><span><b>${todo.length} thing${todo.length > 1 ? 's' : ''} still to do${napp ? `, ${napp} app${napp > 1 ? 's' : ''} to install` : ''}</b><small>${todo[0].by < t ? 'Overdue' : `By ${dateLabel(todo[0].by)}`}: ${esc(todo[0].x)}</small></span><svg><use href="#i-down"/></svg></button>` : ''}</div>`;
   if (gap > 0 && !TEST) html += '<button class="btn small" id="b-test">Try the app before you go</button>';
   html += '<div class="trip">'; let city = null;
   days.forEach((d, i) => {
@@ -866,12 +867,12 @@ function renderWallet() {
     <div class="t-qr"><img alt="QR code ${esc(w.code)}" src="${DATA.qr[w.qr]}"></div></div>`).join('');
   const row = (w) => `<div class="wrow"><div class="a">${esc(w.title)}</div><div class="b">${esc(w.when || '')}</div><div class="c ${/NOT BOOKED/.test(w.ref) ? 'alert' : ''}">${esc(w.ref)}${w.note ? `. ${esc(w.note)}` : ''}</div>${w.tel ? `<a class="b" href="tel:${esc(w.tel.replace(/[^+\d]/g, ''))}">${esc(w.tel)}</a>` : ''}</div>`;
   const grp = (pre) => W.filter((w) => !w.qr && w.k.startsWith(pre)).map(row).join('');
-  const td = [...(DATA.todo || [])].sort((a, b) => !!S.todo?.[a.id] - !!S.todo?.[b.id] || a.by.localeCompare(b.by)), left = td.filter((t) => !S.todo?.[t.id]).length;
-  const todo = td.map((t) => {
+  const all = [...(DATA.todo || [])].sort((a, b) => !!S.todo?.[a.id] - !!S.todo?.[b.id] || a.by.localeCompare(b.by)), apps = all.filter((t) => t.g === 'app'), jobs = all.filter((t) => t.g !== 'app'), left = (l) => l.filter((t) => !S.todo?.[t.id]).length;
+  const rows = (l) => l.map((t) => {
     const done = S.todo?.[t.id], late = !done && t.by < todayStr();
-    return `<div class="todo ${done ? 'done' : ''}"><button class="chk" data-t="${t.id}" aria-pressed="${!!done}" aria-label="${done ? 'Mark not done' : 'Mark done'}: ${esc(t.x)}"><svg><use href="#i-check"/></svg></button><div><div class="a">${esc(t.x)}</div>${t.s ? `<div class="b">${esc(t.s)}</div>` : ''}<div class="b ${late ? 'late' : ''}">${late ? 'Was due' : 'By'} ${dateLabel(t.by)}</div></div></div>`;
+    return `<div class="todo ${done ? 'done' : ''}"><button class="chk" data-t="${t.id}" aria-pressed="${!!done}" aria-label="${done ? 'Mark not done' : 'Mark done'}: ${esc(t.x)}"><svg><use href="#i-check"/></svg></button><div><div class="a">${esc(t.x)}</div>${t.s ? `<div class="b">${esc(t.s)}</div>` : ''}${t.u ? `<a class="b get" href="https://play.google.com/store/apps/details?id=${esc(t.u)}" target="_blank" rel="noopener">Open in Google Play</a>` : `<div class="b ${late ? 'late' : ''}">${late ? 'Was due' : 'By'} ${dateLabel(t.by)}</div>`}</div></div>`;
   }).join('');
-  el.innerHTML = `${tickets}<div class="section-h" id="w-todo">To do, ${left} left</div>${todo}<div class="section-h">Train</div>${grp('t')}<div class="section-h">Flights</div>${grp('f')}<div class="section-h">Hotels</div>${grp('h')}<div class="section-h">Reservations</div>${grp('r')}`;
+  el.innerHTML = `${tickets}<div class="section-h" id="w-todo">To do, ${left(jobs)} left</div>${rows(jobs)}<div class="section-h">Apps to install, ${left(apps)} left</div>${rows(apps)}<div class="section-h">Train</div>${grp('t')}<div class="section-h">Flights</div>${grp('f')}<div class="section-h">Hotels</div>${grp('h')}<div class="section-h">Reservations</div>${grp('r')}`;
   for (const b of $$('.todo .chk', el)) b.onclick = () => { S.todo = { ...S.todo, [b.dataset.t]: !S.todo?.[b.dataset.t] }; save(); renderWallet(); };
 }
 
@@ -893,7 +894,7 @@ function openSettings() {
   $('#s-ai').onclick = () => { closeCard(); showTab('ask'); renderAsk(true); };
   $('#s-exp').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' })); a.download = `trip-plan-${todayStr()}.json`; a.click(); };
   $('#s-reset').onclick = () => { if (confirm('Reset every day to the original plan?')) { S = freshState(); save(); closeCard(); selectDay(selDate, true); } };
-  $('#s-upd').onclick = async () => { const r = await navigator.serviceWorker?.getRegistration(); await r?.update(); toast('Checked. Reload to use the newest version'); };
+  $('#s-upd').onclick = async () => { const r = await navigator.serviceWorker?.getRegistration(); updAsked = true; try { await r?.update(); toast(r?.installing || r?.waiting ? 'New version found, loading it' : 'You have the newest version'); } catch { toast('Could not check. Try again with a connection'); } };
   $('#s-lock').onclick = () => { LS.del('tm.key'); location.reload(); };
 }
 function applyTheme() { if (S.prefs.theme === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.dataset.theme = S.prefs.theme; }
@@ -1077,7 +1078,8 @@ async function runSearch(v, c) {
   const word = v.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''), same = (p) => p.n.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '').includes(word);
   const exact = (p) => p.n.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '').startsWith(word), chain = hits.filter(([, p]) => exact(p)).length > 3;
   if (chain) hits.sort((a, b) => same(b[1]) - same(a[1]) || km(c, a[1]) - km(c, b[1])); else hits.sort((a, b) => exact(b[1]) - exact(a[1]));
-  if (hits.filter(([, p]) => km(c, p) < 60).length > 4) for (let i = hits.length - 1; i >= 0; i--) if (km(c, hits[i][1]) >= 60) hits.splice(i, 1);
+  const generic = !/\S\s+\S/.test(v) && Object.values(NEAR_WORDS).some((re) => re.test(v.trim()));
+  if (hits.filter(([, p]) => km(c, p) < 60).length > (generic ? 0 : 4)) for (let i = hits.length - 1; i >= 0; i--) if (km(c, hits[i][1]) >= 60) hits.splice(i, 1);
   hits.splice(20);
   const amap = cn ? `<a class="prow" href="https://uri.amap.com/search?keyword=${encodeURIComponent(v)}&city=${encodeURIComponent(CITY[cityAt(c.lat, c.lon)].amap)}&src=tripline&callnative=1" target="_blank" rel="noopener"><i style="--c:var(--accent)"></i><span><div class="n">Search "${esc(v)}" in Amap</div><div class="s">Fuller shop list for mainland China</div></span><span class="d"></span></a>` : '';
   const near = hits.filter(([, p]) => km(c, p) < 60);
@@ -1101,6 +1103,11 @@ function dropDots(ids, col, fit = true) {
 // opening hours, phone and website of a searched place
 async function poiDetails(id) {
   const p = POI[id]; if (!p?.osm || p.det) return; p.det = 1;
+  if (inMainland(p.lat, p.lon)) { // Nominatim is blocked there: at least get the Chinese name, for the driver card
+    const f = (await photonAt(p.lat, p.lon, { lang: 'default', radius: '0.1', limit: '30' }))?.features.find((x) => `${x.properties.osm_type}${x.properties.osm_id}` === p.osm), n = f?.properties.name;
+    if (n && /[\u4e00-\u9fff]/.test(n)) { p.zh = n; if ($('#detail').dataset.poi === id && !$('#detail').hidden) openPlace(id); }
+    return;
+  }
   const j = await fetchJson(`https://nominatim.openstreetmap.org/lookup?osm_ids=${p.osm}&format=jsonv2&extratags=1&namedetails=1&accept-language=en`, 8000); const e = j?.[0]; if (!e) return;
   const t = e.extratags || {}, nd = e.namedetails || {};
   p.note = [t.cuisine && kindOf(t.cuisine.split(';')[0]), t.opening_hours && `Hours: ${t.opening_hours}`].filter(Boolean).join('. ') || p.note; p.tel = t.phone || t['contact:phone'] || p.tel; if (p.c !== 'ist') p.zh = nd['name:zh'] || (/[\u4e00-\u9fff]/.test(nd.name || '') ? nd.name : undefined) || p.zh;
@@ -1127,7 +1134,7 @@ function cityAt(lat, lon) {
 }
 function amapMore(label, url) {
   document.querySelector('.amap-more')?.remove();
-  const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noopener'; a.className = 'btn small accent amap-more'; a.textContent = `All ${label.toLowerCase()} in Amap`;
+  const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noopener'; a.className = 'btn small accent amap-more'; a.textContent = 'More in Amap';
   document.body.appendChild(a); setTimeout(() => a.remove(), 15000);
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1148,6 +1155,14 @@ async function nearbyPlaces(phrases, lat, lon, radius) {
   }
   return ok ? [...out.values()] : null;
 }
+// same search through Photon, which answers from mainland China where Nominatim is blocked
+const PHOTON_TAGS = { supermarket: ['shop:supermarket', 'shop:convenience'], cafe: ['amenity:cafe'], food: ['amenity:restaurant', 'amenity:fast_food'], bar: ['amenity:bar', 'amenity:pub'], pharmacy: ['amenity:pharmacy', 'shop:chemist'], atm: ['amenity:atm', 'amenity:bank'], toilets: ['amenity:toilets'], metro: ['railway:station', 'railway:subway_entrance'] };
+const photonAt = (lat, lon, x) => fetchJson(`https://photon.komoot.io/reverse?${new URLSearchParams({ lat: lat.toFixed(5), lon: lon.toFixed(5), lang: 'en', ...x })}`, 10000);
+async function nearbyPhoton(k, lat, lon, radius) {
+  const res = await Promise.all(PHOTON_TAGS[k].map((t) => photonAt(lat, lon, { radius: (radius / 1000).toFixed(1), limit: '40', osm_tag: t })));
+  if (res.every((r) => !r)) return null;
+  return res.flatMap((r) => r?.features || []).map((f) => { const t = f.properties, [x, y] = f.geometry.coordinates; return { osm_type: { N: 'node', W: 'way', R: 'relation' }[t.osm_type] || 'node', osm_id: t.osm_id, lat: y, lon: x, name: t.name, ph: 1, display_name: ['', ...[[t.housenumber, t.street].filter(Boolean).join(' ') || t.locality, t.district].filter(Boolean)].join(', ') }; });
+}
 async function searchNearby(k, lat, lon) {
   const [, label, phrases, zh, col] = NEAR.find((x) => x[0] === k);
   const cn = inMainland(lat, lon), city = cityAt(lat, lon);
@@ -1155,8 +1170,8 @@ async function searchNearby(k, lat, lon) {
   const amapUrl = `https://uri.amap.com/search?keyword=${encodeURIComponent(zh)}&center=${glon},${glat}&radius=1500&src=tripline&callnative=1`;
   const radius = 1200;
   closeCard(); closeSearch(); toast(`Looking for ${label.toLowerCase()} nearby`);
-  const els = await nearbyPlaces(phrases, lat, lon, radius);
-  layers.near.clearLayers();
+  const els = (!cn && await nearbyPlaces(phrases, lat, lon, radius)) || await nearbyPhoton(k, lat, lon, radius);
+  layers.near.clearLayers(); $('#toast').classList.remove('show');
   if (!els) { toast(cn ? 'Map search is unreachable. Use Amap' : 'Nearby search needs a connection'); if (cn) amapMore(label, amapUrl); return; }
   const here = { lat, lon };
   const list = els.map((e) => ({ e, la: +e.lat, lo: +e.lon })).filter((x) => km(here, { lat: x.la, lon: x.lo }) * 1000 <= radius * 1.45)
@@ -1167,7 +1182,7 @@ async function searchNearby(k, lat, lon) {
     const name = nd['name:en'] || e.name || nd.name || label;
     const id = `poi_${e.osm_type[0]}${e.osm_id}`;
     const note = [t.cuisine && t.cuisine.replace(/[;_]/g, ', '), t.brand && t.brand !== name && t.brand, t.opening_hours && `Hours: ${t.opening_hours}`].filter(Boolean).join('. ');
-    POI[id] = { n: name, zh: nd['name:zh'] || (cn || city === 'hk' || city === 'mo' ? nd.name : undefined), c: city, cat: ['cafe', 'food'].includes(k) ? 'eat' : k === 'bar' ? 'drink' : k === 'metro' ? 'move' : 'see', lat: la, lon: lo, note, addr: e.display_name?.split(',').slice(1, 3).join(',').trim(), tel: t.phone || t['contact:phone'], kind: label };
+    POI[id] = { n: name, zh: nd['name:zh'] || (cn || city === 'hk' || city === 'mo' ? nd.name : undefined), c: city, cat: ['cafe', 'food'].includes(k) ? 'eat' : k === 'bar' ? 'drink' : k === 'metro' ? 'move' : 'see', lat: la, lon: lo, note, addr: e.display_name?.split(',').slice(1, 3).join(',').trim(), tel: t.phone || t['contact:phone'], kind: label, osm: e.ph ? `${e.osm_type[0].toUpperCase()}${e.osm_id}` : undefined };
     ids.push(id);
   }
   const n = list.length;
@@ -1300,7 +1315,15 @@ function resumeTest() {
 
 /* ---------------- boot ---------------- */
 async function boot() {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    const had = !!navigator.serviceWorker.controller, t0 = performance.now();
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!had) return;
+      const busy = NAV?.nav || NAV?.route || picker || !$('#detail').hidden || /INPUT|TEXTAREA/.test(document.activeElement?.tagName || '');
+      if (updAsked || (!busy && performance.now() - t0 < 20000)) location.reload(); else toast('Updated. The new version shows next time you open the app');
+    });
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
   DATA = await unlock(); TR = createTransit(DATA.metro);
   S = loadState(); save(); applyTheme();
   gps = LS.get('tm.me', null); if (gps && Date.now() - gps.t > 6 * 3600e3) gps = null;

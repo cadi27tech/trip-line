@@ -387,6 +387,7 @@ a.btn.accent { color: #fff; }
 .todo .a { font-weight: 500; }
 .todo .b { font-size: 13px; color: var(--text-2); margin-top: 2px; overflow-wrap: anywhere; }
 .todo .late { color: var(--bad); }
+.todo .get { display: inline-flex; align-items: center; min-height: 44px; margin: 0; color: var(--accent); font-weight: 500; }
 .todo.done .a { color: var(--text-3); text-decoration: line-through; }
 
 /* test mode */

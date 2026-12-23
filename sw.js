@@ -1,9 +1,9 @@
-const VERSION = 'tl-v9';
+const VERSION = 'tl-v11';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'assistant.js', 'transit.js', 'nav.js', 'data.enc', 'manifest.webmanifest', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/anthropic.mjs', 'fonts/schibsted.woff2', 'icons/icon-192.png', 'icons/icon-512.png'];
 const TILE_HOSTS = /(\.is\.autonavi\.com|^tile\.openstreetmap\.org)$/;
 const ROUTE_HOST = 'routing.openstreetmap.de';
 
-self.addEventListener('install', (e) => { e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
+self.addEventListener('install', (e) => { e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith('tl-') && k !== VERSION).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
@@ -20,18 +20,17 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   if (url.hostname === ROUTE_HOST) {
-    e.respondWith(fetch(req).then((res) => { if (res.ok) { const cl = res.clone(); caches.open('routes').then((c) => c.put(req, cl)); } return res; }).catch(() => caches.match(req).then((r) => r || Response.error())));
+    // roads do not change during the trip: a saved route is instant and works on a dead link
+    e.respondWith(caches.open('routes').then(async (c) => { const hit = await c.match(req.url); if (hit) return hit; const res = await fetch(req); if (res.ok) c.put(req.url, res.clone()); return res; }).catch(() => Response.error()));
     return;
   }
   if (url.origin === location.origin) {
-    // network first with a short timeout, cache as the offline fallback
+    // saved copy first: opens at once on a slow or blocked link, and one version never mixes with another.
+    // Every release bumps VERSION, so a new sw.js brings the whole new set.
     e.respondWith(caches.open(VERSION).then(async (c) => {
-      const net = fetch(req, { cache: 'no-cache' }).then((res) => { if (res.ok) c.put(req, res.clone()); return res; }).catch(() => null);
-      const timeout = new Promise((r) => setTimeout(() => r(null), 3000));
-      const res = await Promise.race([net, timeout]);
-      if (res) return res;
-      const hit = await c.match(req, { ignoreSearch: true });
-      return hit || (await net) || new Response('Offline', { status: 503 });
-    }));
+      const hit = await c.match(req, { ignoreSearch: true }); if (hit) return hit;
+      const res = await fetch(req); if (res.ok) c.put(req, res.clone());
+      return res;
+    }).catch(() => new Response('Offline', { status: 503 })));
   }
 });
