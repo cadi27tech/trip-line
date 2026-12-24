@@ -782,6 +782,7 @@ function openPlace(id, ctx) {
       ${p.zh ? '<button class="btn" id="c-driver">Driver card</button>' : ''}
       ${p.tel ? `<a class="btn" href="tel:${esc(p.tel.replace(/[^+\d]/g, ''))}"><svg><use href="#i-phone"/></svg>Call</a>` : ''}
       <button class="btn" id="c-map">Show on map</button>
+      <button class="btn" id="c-ask">${icon('i-sparkle')}Ask AI</button>
       ${appName(p) === 'Amap' ? `<a class="btn" href="${goUrl(p, est?.mode || 'walk')}" target="_blank" rel="noopener">Open in Amap</a>` : `<a class="btn" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${p.n} ${p.addr || ''} ${CITY[p.c].name}`)}" target="_blank" rel="noopener">Google reviews</a>`}
     </div>`;
   if (it && off(it)) html += '<div class="edit-row"><span class="grow">Not in the timing of this day</span><button class="btn small accent" id="e-skip">Add to the day</button></div>';
@@ -801,6 +802,7 @@ function openPlace(id, ctx) {
   }
   openCard(html);
   $('#c-map').onclick = () => { closeCard(); flyToWgs(p.lat, p.lon, 17); };
+  $('#c-ask').onclick = () => { closeCard(); showTab('ask'); window.TL_ASSIST?.askAbout(p); };
   $('#c-route').onclick = () => directionsTo(p); if ($('#c-start')) $('#c-start').onclick = () => directionsTo(p, true);
   $('#detail').dataset.poi = POI[id] ? id : ''; if (POI[id]) poiDetails(id);
   if ($('#c-driver')) $('#c-driver').onclick = () => openDriver(p);
@@ -1055,15 +1057,22 @@ function localRows(v, c) {
   }
   $('#q-list').innerHTML = html; bindRows($('#q-list')); const N = $('#q-cat'); if (N) N.onclick = () => searchNearby(Object.entries(NEAR_WORDS).find(([, re]) => re.test(q))[0], c.lat, c.lon);
 }
+// second map search for when Photon is down. Blocked in mainland China, so only outside it. Same shape as a Photon answer.
+let phDown = 0;
+async function backupSearch(q, c) {
+  if (inMainland(c.lat, c.lon)) return null;
+  const j = await fetchJson(`https://nominatim.openstreetmap.org/search?${new URLSearchParams({ q, format: 'jsonv2', limit: '10', namedetails: '1', 'accept-language': 'en', viewbox: [c.lon - 0.4, c.lat + 0.3, c.lon + 0.4, c.lat - 0.3].map((n) => n.toFixed(3)).join(','), bounded: '1' })}`, 9000);
+  return j && { features: j.map((e) => ({ properties: { name: e.name, names: Object.values(e.namedetails || {}), osm_type: e.osm_type[0].toUpperCase(), osm_id: e.osm_id, osm_value: e.type, street: (e.display_name || '').split(', ').slice(1, 3).join(', ') }, geometry: { coordinates: [+e.lon, +e.lat] } })) };
+}
 async function runSearch(v, c) {
   const seq = ++sSeq, cn = inMainland(c.lat, c.lon);
   if (!$('#q-map')) localRows(v, c);
   // two looks at once: what is within walking distance, and the best match anywhere
   const ph = (x) => fetchJson(`https://photon.komoot.io/api/?${new URLSearchParams({ q: v, lat: c.lat.toFixed(4), lon: c.lon.toFixed(4), lang: 'en', ...x })}`, 9000);
   const dy = 0.013, dx = dy / Math.cos(c.lat * PI / 180);
-  const both = () => Promise.all([ph({ limit: '15', bbox: [c.lon - dx, c.lat - dy, c.lon + dx, c.lat + dy].map((n) => n.toFixed(4)).join(',') }), ph({ limit: '15' })]);
+  const both = () => (Date.now() < phDown ? [null, null] : Promise.all([ph({ limit: '15', bbox: [c.lon - dx, c.lat - dy, c.lon + dx, c.lat + dy].map((n) => n.toFixed(4)).join(',') }), ph({ limit: '15' })]));
   let [close, wide] = await both();
-  if (!close && !wide && navigator.onLine !== false) { await wait(1500); if (seq !== sSeq) return; [close, wide] = await both(); }
+  if (!close && !wide && navigator.onLine !== false) { await wait(1500); if (seq !== sSeq) return; [close, wide] = await both(); if (!close && !wide) { phDown = Date.now() + 120e3; if (seq !== sSeq) return; wide = await backupSearch(v, c); } }
   const j = close || wide ? { features: [...(wide?.features || []), ...(close?.features || [])] } : null;
   if (seq !== sSeq || !$('#q-map')) return;
   const hits = []; const seen = [];
@@ -1193,6 +1202,29 @@ async function searchNearby(k, lat, lon) {
   if (cn) amapMore(label, amapUrl);
 }
 
+/* ---------------- places named by another AI ---------------- */
+const plain = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+const alike = (a, b) => { const x = plain(a), y = plain(b), n = Math.min(x.length, y.length); return n >= (/[\u4e00-\u9fff]/.test(x + y) ? 2 : 4) && (x === y || (n / Math.max(x.length, y.length) >= 0.4 && (x.includes(y) || y.includes(x)))); };
+// en, zh: the names it gave. Saved places win; then the map, only when the name really matches. Never a guessed pin.
+async function findPlace(en, zh, c) {
+  const own = Object.entries(allPlaces()).filter(([, p]) => km(c, p) < 60 && (alike(en, p.n) || (zh && p.zh && alike(zh, p.zh.split('（')[0])))).sort((a, b) => km(c, a[1]) - km(c, b[1]))[0];
+  if (own) return own[0];
+  // one lookup at a time: the free map search refuses bursts
+  let hit = null, answered = false;
+  for (const q of new Set([zh, en].filter(Boolean))) {
+    const ask = () => fetchJson(`https://photon.komoot.io/api/?${new URLSearchParams({ q, lat: c.lat.toFixed(4), lon: c.lon.toFixed(4), limit: '10', lang: /[\u4e00-\u9fff]/.test(q) ? 'default' : 'en' })}`, 9000);
+    let g = Date.now() < phDown ? null : await ask();
+    if (!g && navigator.onLine !== false) { phDown = Math.max(phDown, Date.now() + 120e3); g = await backupSearch(q, c); await wait(800); }
+    if (!g) continue; answered = true;
+    hit = g.features.map((f) => ({ t: f.properties, lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] })).filter((h) => h.t.name && km(c, h) < 60 && [h.t.name, ...(h.t.names || [])].some((n) => alike(q, n)) && !/bus_stop|parking/.test(h.t.osm_value)).sort((a, b) => km(c, a) - km(c, b))[0];
+    if (hit) break; await wait(300);
+  }
+  if (!hit) return answered ? '' : null;
+  const t = hit.t, id = `poi_${(t.osm_type || 'N').toLowerCase()}${t.osm_id}`, val = t.osm_value || '';
+  POI[id] = POI[id] || { n: en || t.name, zh: zh || undefined, c: cityAt(hit.lat, hit.lon), cat: FOODISH.test(val) ? 'eat' : DRINKISH.test(val) ? 'drink' : MOVEISH.test(val) ? 'move' : 'see', lat: hit.lat, lon: hit.lon, addr: [[t.housenumber, t.street].filter(Boolean).join(' '), t.district, t.city || t.state].filter((x, i, a) => x && a.indexOf(x) === i).join(', '), kind: kindOf(val), osm: `${(t.osm_type || 'N')[0]}${t.osm_id}` };
+  return id;
+}
+
 /* ---------------- assistant ---------------- */
 import('./assistant.js').then((m) => { window.TL_ASSIST = m; }).catch(() => {});
 function renderAsk(forceSetup) { if (window.TL_ASSIST) window.TL_ASSIST.render($('#pane-ask'), API, forceSetup); else $('#pane-ask').innerHTML = '<p class="ask-empty">Loading</p>'; }
@@ -1206,7 +1238,11 @@ const API = {
   focusPlace(id) { const p = P(id); if (p) flyToWgs(p.lat, p.lon, 16); },
   focusDay(date) { selectDay(date, true); },
   setState(s) { S = s; save(); },
-  goUrl,
+  goUrl, findPlace, cityAt, toast,
+  get here() { if (me) return { lat: me.lat, lon: me.lon, gps: 1 }; const c = centerWgs(); return { lat: c[0], lon: c[1] }; },
+  mainland: (p) => inMainland(p.lat, p.lon),
+  row: (id, sub) => rowHtml(id, P(id), sub, '#c2410c'),
+  results(ids, html) { if (ids.length) dropDots(ids, '#c2410c'); openCard(html); bindRows($('#detail')); },
   // Claude is not offered in mainland China, Hong Kong or Macau: where the phone really is, by GPS, else by its time zone
   get noAsk() {
     const z = Intl.DateTimeFormat().resolvedOptions().timeZone, c = me && TEST?.kind !== 'trip' ? (inMainland(me.lat, me.lon) ? 'cn' : cityAt(me.lat, me.lon)) : { 'Asia/Shanghai': 'cn', 'Asia/Urumqi': 'cn', 'Asia/Hong_Kong': 'hk', 'Asia/Macau': 'mo' }[z];

@@ -65,7 +65,7 @@ function validate(tool, input) {
 function dayRows(A, date) {
   const { rows } = A.schedule(date, { fromNow: A.state.prefs.fromNow });
   return rows.map((r, i) => ({
-    i, uid: r.it.uid, place_id: r.it.p, name: r.p.n, city: r.p.c, start: r.skipped ? null : A.fmtT(r.start), planned_time: r.it.t || null,
+    i, uid: r.it.uid, place_id: r.it.p, name: r.p.n, city: r.p.c, start: r.skipped || (r.past && !r.it.t) ? null : A.fmtT(r.start), planned_time: r.it.t || null,
     fixed: !!r.it.f, minutes: r.it.d || 0, optional: !!r.it.o, skipped: !!r.it.skip, done: !!r.it.done, note: r.it.x || undefined,
     leg_in: r.leg ? { mode: r.leg.mode, minutes: r.leg.min, km: +r.leg.km.toFixed(2), from_user: !!r.fromMe } : null,
     late_min: r.late > 0 ? Math.round(r.late) : undefined,
@@ -159,11 +159,11 @@ let root, A;
 export function render(el, api, forceSetup) {
   root = el; A = api;
   if (A.noAsk && !forceSetup) {
-    el.innerHTML = `<div class="ask-empty"><div><b>Ask is off in ${A.noAsk}</b></div><div>Claude is not offered in mainland China, Hong Kong or Macau. It works again in Istanbul and at home.</div><div>Your plan, map, tickets and metro directions still work here. To move, skip or add stops, use Change on the day.</div></div>`;
-    return;
+    return renderHand();
   }
   const ai = LS.get('tm.ai', {});
-  if (!ai.key || forceSetup) return renderSetup(ai);
+  if (forceSetup) return renderSetup(ai);
+  if (!ai.key || useHand) return renderHand();
   el.innerHTML = `<div class="ask-log" id="ask-log"></div>
     <div class="ask-bar"><textarea id="ask-in" rows="1" placeholder="Ask or tell me what to change"></textarea><button class="send" id="ask-send" aria-label="Send"><svg><use href="#i-send"/></svg></button></div>`;
   paint();
@@ -172,12 +172,91 @@ export function render(el, api, forceSetup) {
   inp.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(pointer:fine)').matches) { e.preventDefault(); send(); } };
   $('#ask-send').onclick = send;
 }
+
+/* ---------- Gemini, Qwen or DeepSeek: they get the question, their answer comes back as pins ---------- */
+let useHand = false;
+const hand = LS.get('tm.hand', { q: '', a: '' });
+const keep = () => LS.set('tm.hand', hand);
+const AIS = { gemini: ['Gemini', 'https://gemini.google.com/app'], qwen: ['Qwen', 'https://chat.qwen.ai/'], deepseek: ['DeepSeek', 'https://chat.deepseek.com/'] };
+export function askAbout(p) {
+  const q = `Tell me about ${p.n}${p.zh && p.zh !== p.n ? ` (${p.zh})` : ''}: is it open now, what should we order or see, about what price, and is there something better close by?`;
+  if ($('#ask-in')) { const i = $('#ask-in'); i.value = q; i.oninput(); i.focus(); return; }
+  hand.q = q; hand.a = ''; keep(); render(root, A);
+}
+// Only place names and times go in: no booking codes, names of people or notes.
+function handPrompt(q) {
+  const h = A.here, day = A.todayStr(), on = !!A.state.days[day], city = A.CITY[A.cityAt(h.lat, h.lon)].name;
+  const near = Object.values(A.allPlaces()).map((p) => [A.km(h, p), p]).sort((a, b) => a[0] - b[0])[0];
+  const left = on ? A.schedule(day, { fromNow: true }).rows.filter((r) => !r.past && !r.skipped && !r.it.done && r.end >= A.nowMin()).map((r) => `${A.fmtT(r.start)} ${r.p.n}`) : [];
+  return `${q}
+
+About us: two travellers on foot and by public transport. We like good value, local food, craft beer, old and spooky places, quiet views.
+Now: ${A.now().toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' })}, ${city}.
+${h.gps ? `We are at ${h.lat.toFixed(4)}, ${h.lon.toFixed(4)}${near && near[0] < 1.5 ? `, close to ${near[1].n}${near[1].zh ? ` ${near[1].zh}` : ''}` : ''}.` : `We are in ${city}.`}
+${left.length ? `Still on today's plan: ${left.join(', ')}.\n` : ''}
+Search the web if you can, and say so when you are not sure a place is open. Keep it short. Suggest real places near us only.
+Then list every place you suggest, one per line, exactly like this, so my map can read it:
+PLACE | name in English | name in local writing | street or area | why, in a few words`;
+}
+export function readPlaces(text) {
+  const out = [];
+  for (const raw of String(text).split(/\r?\n/)) {
+    const m = raw.replace(/[*`_]/g, '').replace(/｜/g, '|').match(/PLACE\s*\|(.+)/i); if (!m) continue;
+    const [en, zh, area, why] = m[1].split('|').map((x) => x.trim());
+    if (!en || /^name in english$/i.test(en) || out.some((o) => o.en === en)) continue;
+    out.push({ en, zh: zh && zh !== en && !/^(-|n\/?a|none)$/i.test(zh) ? zh : '', area: area || '', why: why || '' });
+  }
+  return out.slice(0, 12);
+}
+function copyText(t) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(t).then(() => true, () => false);
+  const x = document.createElement('textarea'); x.value = t; document.body.appendChild(x); x.select(); let ok = false; try { ok = document.execCommand('copy'); } catch { /* shown below */ } x.remove(); return Promise.resolve(ok);
+}
+function renderHand() {
+  const cn = A.mainland(A.here), order = cn ? ['qwen', 'deepseek', 'gemini'] : ['gemini', 'qwen', 'deepseek'], ai = LS.get('tm.ai', {});
+  root.innerHTML = `<div class="hand">
+    <label for="h-q">Your question</label>
+    <textarea id="h-q" rows="3" placeholder="Good craft beer near us, open now?">${esc(hand.q)}</textarea>
+    <div class="sugg">${['Good local food near us, open now', 'A quiet bar with a view near us', 'We have 2 free hours, what is worth it near here?'].map((s) => `<button class="chip">${s}</button>`).join('')}</div>
+    <div class="actions">${order.map((k, i) => `<a class="btn ${i ? '' : 'accent'}" data-ai="${k}" href="${AIS[k][1]}" target="_blank" rel="noopener">${i ? AIS[k][0] : `Copy and open ${AIS[k][0]}`}</a>`).join('')}</div>
+    <p>Each button copies your question with the time, your location and today's places, then opens that AI. Paste it there. Booking codes are never included.</p>
+    <label for="h-a">Its answer</label>
+    <textarea id="h-a" rows="4" placeholder="Paste the whole answer here">${esc(hand.a)}</textarea>
+    <div class="actions"><button class="btn" id="h-paste">Paste</button><button class="btn accent" id="h-find">Show places on the map</button></div>
+    <p id="h-out" role="status"></p>
+    ${A.noAsk ? `<p>Claude is not offered in ${esc(A.noAsk)}. It works again in Istanbul and at home.</p>` : `<button class="btn small ghost" id="h-claude">${ai.key ? 'Back to Claude' : 'Set up Claude, which can also change the plan'}</button>`}</div>`;
+  const q = $('#h-q'), a = $('#h-a');
+  q.oninput = () => { hand.q = q.value; keep(); }; a.oninput = () => { hand.a = a.value; keep(); };
+  for (const b of root.querySelectorAll('.sugg .chip')) b.onclick = () => { q.value = b.textContent; q.oninput(); };
+  for (const l of root.querySelectorAll('[data-ai]')) l.onclick = (e) => {
+    if (!q.value.trim()) { e.preventDefault(); q.focus(); A.toast('Write a question first'); return; }
+    copyText(handPrompt(q.value.trim())).then((ok) => A.toast(ok ? `Copied. Paste it in ${AIS[l.dataset.ai][0]}` : 'Could not copy. Type the question there'));
+  };
+  $('#h-paste').onclick = async () => { try { const t = await navigator.clipboard.readText(); if (!t.trim()) throw 0; a.value = t; a.oninput(); findAll(); } catch { a.focus(); A.toast('Hold the box and choose Paste'); } };
+  $('#h-find').onclick = findAll;
+  if ($('#h-claude')) $('#h-claude').onclick = () => { useHand = false; render(root, A, !ai.key); };
+}
+let findSeq = 0;
+async function findAll() {
+  const out = $('#h-out'), list = readPlaces(hand.a), seq = ++findSeq;
+  if (!list.length) { out.textContent = hand.a.trim() ? 'No place lines in this answer. Ask it to "list the places as PLACE | English name | local name | area | why".' : 'Paste the answer first.'; return; }
+  const c = A.here, cn = A.mainland(c), city = A.CITY[A.cityAt(c.lat, c.lon)], ids = [];
+  for (const [i, x] of list.entries()) { out.textContent = `Looking on the map, ${i + 1} of ${list.length}`; ids.push(await A.findPlace(x.en, x.zh, c)); if (seq !== findSeq || !out.isConnected) return; }
+  out.textContent = '';
+  const sub = (x) => [x.why, x.area].filter(Boolean).join('. ');
+  const found = list.map((x, i) => [ids[i], sub(x)]).filter(([id], i, all) => id && all.findIndex((y) => y[0] === id) === i), miss = list.filter((x, i) => !ids[i]);
+  const link = (x) => (cn ? `https://uri.amap.com/search?keyword=${encodeURIComponent(x.zh || x.en)}&city=${encodeURIComponent(city.amap)}&src=tripline&callnative=1` : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent([x.en, x.zh, x.area, city.name].filter(Boolean).join(' '))}`);
+  A.results(found.map((x) => x[0]), `<h3>From the AI answer</h3><div class="sub">AI can name places that closed or never existed. Check before going far.</div>
+    <div class="near-list">${found.map(([id, s]) => A.row(id, s)).join('')}</div>
+    ${miss.length ? `<div class="section-h">${ids.includes(null) ? 'Map search did not answer for these' : 'Not found on this map'}</div>${miss.map((x) => `<a class="prow" href="${esc(link(x))}" target="_blank" rel="noopener"><i style="--c:var(--text-3)"></i><span><div class="n">${esc(x.en)} <span class="zh">${esc(x.zh)}</span></div><div class="s">${esc(sub(x))}</div></span><span class="d">Open in ${cn ? 'Amap' : 'Google Maps'}</span></a>`).join('')}` : ''}`);
+}
+
 function renderSetup(ai) {
   root.innerHTML = `<div class="setup"><p>The assistant uses your own Anthropic API key. It is stored only on this phone and sent only to the API address below.</p>
     <input id="ai-key" type="password" placeholder="sk-ant-..." value="${esc(ai.key || '')}" autocomplete="off">
     <input id="ai-base" type="url" placeholder="API address" value="${esc(ai.base || 'https://api.anthropic.com')}">
     <input id="ai-model" type="text" placeholder="Model" value="${esc(ai.model || DEFAULT_MODEL)}">
-    <p>Ask works in Romania and Turkey. Claude is not offered in mainland China, Hong Kong or Macau, so Ask is off there. Plan changes, directions and tickets work without it.</p>
+    <p>Ask works in Romania and Turkey. Claude is not offered in mainland China, Hong Kong or Macau, so there Ask hands your question to Gemini or Qwen instead.</p>
     <button class="btn primary" id="ai-save">Save</button>
     <button class="btn ghost" id="ai-new">Start a new conversation</button></div>`;
   $('#ai-save').onclick = () => { LS.set('tm.ai', { key: $('#ai-key').value.trim(), base: $('#ai-base').value.trim() || 'https://api.anthropic.com', model: $('#ai-model').value.trim() || DEFAULT_MODEL }); render(root, A); };
@@ -188,9 +267,10 @@ function paint(streaming) {
   if (!chat.view.length && !streaming) {
     log.innerHTML = `<div class="ask-empty"><div>Ask about where you are, what is next, or tell me what to change. I can see your location and your plan, search the web and edit the plan.</div>
       <div class="sugg">${['What is next and how do we get there?', 'We are tired, simplify the rest of today', 'Find a good craft beer bar near us that is open now', 'Move tomorrow lunch one hour later'].map((s) => `<button class="chip">${s}</button>`).join('')}</div>
-      <button class="btn small ghost" id="ai-settings">Assistant settings</button></div>`;
+      <div class="sugg"><button class="btn small ghost" id="ai-other">Use Gemini or Qwen</button><button class="btn small ghost" id="ai-settings">Assistant settings</button></div></div>`;
     for (const b of log.querySelectorAll('.sugg .chip')) b.onclick = () => { $('#ask-in').value = b.textContent; send(); };
     $('#ai-settings').onclick = () => render(root, A, true);
+    $('#ai-other').onclick = () => { useHand = true; render(root, A); };
     return;
   }
   log.innerHTML = chat.view.map((v, i) => {
