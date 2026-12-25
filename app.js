@@ -51,7 +51,7 @@ function wgs2gcj(lat, lon) {
   return [lat + dLat, lon + dLon];
 }
 function gcj2wgs(lat, lon) { const [a, b] = wgs2gcj(lat, lon); return [lat * 2 - a, lon * 2 - b]; }
-const HK_POLY = [[113.82, 22.15], [114.45, 22.15], [114.45, 22.56], [114.22, 22.56], [114.1, 22.535], [114.03, 22.51], [113.95, 22.495], [113.9, 22.47], [113.82, 22.36]];
+const HK_POLY = [[113.82, 22.15], [114.45, 22.15], [114.45, 22.56], [114.22, 22.56], [114.1, 22.535], [114.03, 22.51], [113.95, 22.495], [113.9, 22.455], [113.82, 22.36]];
 const MO_BOX = [113.52, 22.1, 113.6, 22.22];
 function inPoly(lon, lat, poly) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if ((yi > lat) !== (yj > lat) && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi) c = !c; } return c; }
 function inMainland(lat, lon) {
@@ -68,7 +68,9 @@ const fmtMin = (m) => { m = Math.round(m); return m < 60 ? `${m} min` : `${Math.
 /* ---------------- time ---------------- */
 const tmin = (t) => { if (!t) return null; const [h, m] = t.split(':').map(Number); return h * 60 + m; };
 const fmtT = (m) => { m = Math.round(m); const d = ((m % 1440) + 1440) % 1440; return `${String(Math.floor(d / 60)).padStart(2, '0')}:${String(d % 60).padStart(2, '0')}`; };
-const clock = () => new Date(Date.now() + (TEST?.off || 0));
+// a phone that kept its old time zone after landing: a fresh position says which zone we are really in
+const zoneOf = () => (!TEST && me && Date.now() - me.t < 1800e3 ? (me.lon > 95 ? 8 : me.lon > 27.5 && me.lon < 45 && me.lat < 42 ? 3 : null) : null);
+const clock = () => { const z = zoneOf(); return new Date(Date.now() + (TEST?.off || 0) + (z == null ? 0 : (z * 60 + new Date().getTimezoneOffset()) * 60e3)); };
 const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 // a night out belongs to the evening it started: until 03:00 it is still the day before (24:30, not 00:30)
 const todayStr = () => ymd(new Date(clock().getTime() - 3 * 3600e3));
@@ -126,10 +128,27 @@ function loadState() {
   const f = freshState(); s.days = s.days || {};
   // plan updates: a day the user never touched follows the new plan, an edited day keeps the edits
   if (!s.base) { const it = s.days['2027-01-01']?.find((x) => x.uid === '2027-01-01-0'); if (it?.t === '09:45') it.t = '09:30'; }
-  for (const d of Object.keys(f.days)) if (!s.days[d] || (s.base?.[d] && JSON.stringify(s.days[d]) === s.base[d])) s.days[d] = f.days[d];
+  const bare = (a) => JSON.stringify(a.map(({ done, at, ...x }) => x)), today = todayStr(); s.news = { ...s.news };
+  for (const d of Object.keys(f.days)) {
+    const old = s.base?.[d]; if (!s.days[d]) { s.days[d] = f.days[d]; continue; }
+    if (!old || old === f.base[d] || d < today) continue;
+    if (bare(s.days[d]) === bare(JSON.parse(old))) s.days[d] = carryTicks(s.days[d], f.days[d]);
+    else {      // edited: keep the edits, but correct the booked times the user never changed
+      const was = new Map(JSON.parse(old).map((x) => [x.uid, x]));
+      for (const it of s.days[d]) { const o = was.get(it.uid), n = o && o.p === it.p && o.f && it.t === o.t && f.days[d].filter((x) => x.p === it.p && x.f).sort((x, y) => Math.abs(tmin(x.t) - tmin(o.t)) - Math.abs(tmin(y.t) - tmin(o.t)))[0]; if (n) for (const k of ['t', 'by', 'dep', 'plan', 'bag', 'x']) { if (n[k] == null) delete it[k]; else it[k] = n[k]; } }
+      s.news[d] = 1;
+    }
+  }
   return { ...f, ...s, base: f.base, prefs: { ...f.prefs, ...s.prefs } };
 }
-function save() { if (TEST) { TEST.state = S; LS.set('tm.test', TEST); } else LS.set('tm.state', S); }
+// a newer plan for a day: what was already done there stays done
+function carryTicks(from, to) { const left = [...from]; return to.map((x) => { const i = left.findIndex((y) => y.p === x.p); if (i < 0) return x; const [y] = left.splice(i, 1); return { ...x, ...(y.done ? { done: true } : {}), ...(y.at != null ? { at: y.at } : {}) }; }); }
+let fullSaid = false;
+function save() {
+  if (TEST) { TEST.state = S; LS.set('tm.test', TEST); return; }
+  if (LS.set('tm.state', S)) return;
+  LS.del('tm.routes'); if (!LS.set('tm.state', S) && !fullSaid) { fullSaid = true; alert('The phone storage is full. Changes to the plan are not being saved.'); }
+}
 const POI = {};
 const P = (id) => S.places[id] || DATA.places[id] || POI[id];
 const allPlaces = () => ({ ...DATA.places, ...S.places });
@@ -152,15 +171,25 @@ function estimateLeg(a, b, via, city) {
   else min = k * 1.2 / (28 + Math.min(k, 20) * 0.6) * 60 + 12; // metro, tram, transit; long lines run faster
   const cached = routeCache.get(legKey(m === 'walk' ? 'foot' : 'car', a, b));
   if (cached && (m === 'walk' || m === 'taxi')) min = m === 'walk' ? cached.min : cached.min * 1.25 + 6;
-  return { mode: m, km: cached && (m === 'walk' || m === 'taxi') ? cached.km : k, min: Math.max(1, Math.round(min)) };
+  return { mode: m, km: cached && (m === 'walk' || m === 'taxi') ? cached.km : k, exact: !!cached, min: Math.max(1, Math.round(min)) };
 }
 function cityOf(p) { return p.c; }
 
 // left out of the timing: skipped by the user, or listed under "If there's time"
 const off = (it) => !!(it.skip || it.o);
 const LATE = 5;
+const closeMin = (p) => { const c = tmin(p.close); return c == null ? null : c < 360 ? c + 1440 : c; };
+const DAYS = ['Sundays', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays'];
+// opening hours against the planned visit: closed that weekday, already closed, or closing while we are there
+function shutNote(p, date, start, end) {
+  if (p.off != null && new Date(`${date}T12:00`).getDay() === p.off) return { bad: 1, t: `Closed on ${DAYS[p.off]}` };
+  const c = closeMin(p); if (c == null) return null;
+  return start >= c - 5 ? { bad: 1, t: `Closes at ${p.close}` } : end > c + 5 ? { t: `Closes at ${p.close}` } : null;
+}
 const reach = (it) => ((it.d || 0) >= 90 ? 1 : (it.d || 0) >= 60 ? 0.5 : 0.35);      // big places: walking around inside is not leaving
-const atBooking = (it, p, t, now) => !!me && it.f && t != null && t <= now && now < t + (it.d || 0) && km(me, p) < 0.2;      // app opened while already there
+// how long a booking holds us: from the time we should be there, or from the opening if that is later
+const holds = (it, p, t) => { const o = tmin(p.open); return (o != null && o > t && o - t < 240 ? o - t : 0) + (p.cat === 'move' && !it.d ? 90 : it.d || 0); };
+const atBooking = (it, p, t, now) => !!me && it.f && t != null && t <= now && now < t + holds(it, p, t) && km(me, p) < (p.cat === 'move' ? 0.5 : 0.2);      // app opened while already there
 function schedule(date, { fromNow } = {}) {
   const items = S.days[date] || [];
   const isToday = date === todayStr();
@@ -169,19 +198,25 @@ function schedule(date, { fromNow } = {}) {
   let prevP = null, prevEnd = null, lastStart = -1, nowInserted = false;
   // a booking whose start time has passed means everything before it is behind us, even if nothing was ticked
   const now = nowMin(); let behind = -1, busyUntil = 0;
-  if (useNow) items.forEach((it, i) => { const t = tmin(it.t); if (!it.f || off(it) || t == null || t > now) return;
-    const p = P(it.p), end = t + (it.d || 0), there = it.done || it.at != null || !me || now >= end || km(me, p) < (p.cat === 'move' ? 2.5 : 0.8);
+  if (useNow) items.forEach((it, i) => { let t = tmin(it.t); if (t != null && t < 180) t += 1440; if (!it.f || off(it) || t == null || t > now) return;
+    const p = P(it.p), end = t + holds(it, p, t), there = it.done || it.at != null || !me || now >= end || km(me, p) < (p.cat === 'move' ? 2.5 : 0.8);
     const here = !it.done && (it.at != null || atBooking(it, p, t, now));
     if (there) { behind = here ? i - 1 : i; busyUntil = here ? 0 : end; } else { behind = i - 1; busyUntil = 0; }   // late and still on the way: this booking is next, not done
   });
-  const firstLive = useNow ? items.findIndex((it, i) => i > behind && !it.done && !off(it) && !(i === 0 && !it.d && items.length > 1)) : -1;
+  // well on the way to a ferry, train or plane: whatever came just before it is behind us, the bags too
+  if (useNow && me) items.forEach((it, j) => { const t = tmin(it.t), p = P(it.p); if (!it.f || off(it) || p.cat !== 'move' || t == null || t <= now || ['train', 'ferry', 'flight'].includes(it.via)) return;
+    let i = j - 1; while (i > behind && off(items[i])) i--; if (i <= behind) return;
+    const q = P(items[i].p), qt = tmin(items[i].t); if (qt != null && qt + (items[i].d || 0) + 15 < now && km(me, q) > 3 && km(me, p) < km(q, p) * 0.9) behind = i;
+  });
+  if (useNow && !me) schedule(date, {}).rows.forEach((r, i) => { if (!r.skipped && r.end <= now && i < items.length - 1) behind = Math.max(behind, i); });      // no location: follow the clock
+  const firstLive = useNow ? items.findIndex((it, i) => i > behind && !it.done && !off(it) && !(i === 0 && !it.d && !it.f && items.length > 1 && !(tmin(it.t) > now + 40))) : -1;      // the start of the day is not a stop, except in the night before
   items.forEach((it, idx) => {
     const p = P(it.p);
     const row = { it, p, idx, leg: null, late: 0, wait: 0 };
     if (off(it)) { row.skipped = true; rows.push(row); return; }
     if (useNow && firstLive > 0 && idx < firstLive && me) { row.past = true; row.start = row.end = tmin(it.t) ?? 0; prevP = p; rows.push(row); return; }
     let target = tmin(it.t);
-    if (target != null && lastStart >= 0 && target < lastStart - 360) target += 1440;
+    if (target != null && (target < 180 || (lastStart >= 0 && target < lastStart - 360))) target += 1440;      // days start after 03:00
     let arrive;
     const since = it.at ?? (atBooking(it, p, target, now) ? target : null);
     if (useNow && idx === firstLive && me && since != null && km(me, p) < reach(it)) {      // already there: the visit started when we arrived, not now
@@ -192,13 +227,14 @@ function schedule(date, { fromNow } = {}) {
     if (useNow && idx === firstLive && me) {
       row.fromMe = true; row.from = me;
       const leg = estimateLeg(me, p, km(me, p) <= 1 && !['train', 'ferry', 'flight'].includes(it.via) ? 'walk' : it.via, p.c);      // no tram for a few hundred metres
-      row.leg = leg; arrive = Math.max(now, busyUntil) + (leg.min ?? 0);
+      if (it.lm && km(me, p) > 25) leg.min = it.lm;
+      row.leg = leg; arrive = leg.scheduled && target != null ? target : Math.max(now, busyUntil) + (leg.min ?? 0);
       if (lastStart >= 0 && arrive < lastStart - 360) arrive += 1440;
       nowInserted = true;
     } else if (prevP == null) {
       arrive = target ?? (useNow && idx === firstLive ? nowMin() : 9 * 60);
     } else {
-      const leg = estimateLeg(prevP, p, it.via, p.c);
+      const leg = estimateLeg(prevP, p, it.via, p.c); if (it.lm) leg.min = it.lm;      // a coach with a known travel time
       row.leg = leg; row.from = prevP;
       arrive = leg.scheduled && target != null ? target : prevEnd + (leg.min ?? 0);
     }
@@ -206,7 +242,7 @@ function schedule(date, { fromNow } = {}) {
     if (target != null && (it.f || prevP == null)) { start = Math.max(arrive, target); row.wait = Math.max(0, target - arrive); const by = tmin(it.by); row.late = it.f ? Math.max(0, arrive - (by != null ? Math.max(by + (by < target - 360 ? 1440 : 0), target) : target)) : 0; }
     const open = tmin(p.open);
     if (open != null && start < open && start > open - 240) { row.wait += open - start; start = open; }
-    row.arrive = arrive; row.start = start; row.end = start + (it.d || 0);
+    row.arrive = arrive; row.start = start; row.end = start + (it.d || 0); row.shut = shutNote(p, date, start, row.end);
     row.isNow = useNow && idx === firstLive;
     lastStart = start; prevP = p; prevEnd = row.end;
     rows.push(row);
@@ -230,7 +266,7 @@ function optimizeDay(date, { fromNow } = {}) {
   const startIdx = fromNow && isToday ? Math.max(0, items.findIndex((it) => !it.done && !off(it))) : 0;
   const head = items.slice(0, startIdx), rest = items.slice(startIdx).filter((it) => !off(it)), parked = items.slice(startIdx).filter(off);
   // anchors: fixed items, the first item, the last item, and anything with a scheduled (train/ferry/flight) arrival
-  const isAnchor = (it, i, arr) => it.f || i === 0 && head.length === 0 || i === arr.length - 1 || ['train', 'ferry', 'flight'].includes(it.via) || it.done;
+  const isAnchor = (it, i, arr) => it.f || i === 0 && head.length === 0 || i === arr.length - 1 || it.bag || ['stay', 'move'].includes(P(it.p).cat) || ['train', 'ferry', 'flight'].includes(it.via) || it.done;
   const out = [];
   let seg = [];
   const flush = () => {
@@ -295,7 +331,8 @@ function addBack(date, uid) {
 function bestInsertIndex(date, newItem) {
   const items = S.days[date]; let best = items.length, bestCost = Infinity;
   const live = date === todayStr() ? items.findIndex((it, i) => i && !it.done && !off(it)) : -1;      // never before the stop we are on
-  for (let i = Math.max(1, live); i <= items.length; i++) { const cand = [...items.slice(0, i), newItem, ...items.slice(i)]; const c = dayCost(cand, date); if (c < bestCost) { bestCost = c; best = i; } }
+  const end = items.length > 1 && ['stay', 'move'].includes(P(items[items.length - 1].p).cat) ? items.length - 1 : items.length; if (live > end) return items.length; best = end;      // not after the last hotel or the airport
+  for (let i = Math.max(1, live); i <= end; i++) { const cand = [...items.slice(0, i), newItem, ...items.slice(i)]; const c = dayCost(cand, date); if (c < bestCost) { bestCost = c; best = i; } }
   return best;
 }
 
@@ -494,32 +531,66 @@ function drawMe() {
 function drawAll() { drawPins(); drawDay(); drawMe(); }
 
 /* ---------------- location ---------------- */
+let geoErr = '';
 function startGeo() {
-  if (!('geolocation' in navigator)) return;
+  if (!('geolocation' in navigator)) { geoErr = 'This browser gives no location'; return; }
   navigator.geolocation.watchPosition((pos) => {
     gps = { lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy, t: Date.now() };
-    LS.set('tm.me', gps);
+    LS.set('tm.me', gps); geoErr = '';
     if (TEST?.kind === 'trip') return;
     const first = !me; me = gps;
     if (pos.coords.speed > 1 && pos.coords.heading != null) heading = Math.round(pos.coords.heading);
-    drawMe(); if (NAV?.nav) { NAV.tick(); return; } if (first) NAV?.refresh();
+    drawMe(); if (NAV?.nav && !NAV.nav.done) { NAV.tick(); return; } newDay(); if (first) NAV?.refresh();
     if (follow) map.panTo(disp(me.lat, me.lon), { animate: true });
     if ((track(first) || first) && selDate === todayStr() && !over) { renderDay(); drawDay(); refineDay(selDate); }
-  }, () => {}, { enableHighAccuracy: true, maximumAge: 1000, timeout: 30000 });
+  }, (e) => { geoErr = e.code === 1 ? 'Location is off for this app. Turn it on in the phone settings' : 'No location signal here. Times follow the plan'; }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 30000 });
   const onOri = (e) => { if (e.alpha == null) return; const h = e.webkitCompassHeading ?? (360 - e.alpha); heading = Math.round(h); throttleMe(); };
   window.addEventListener('deviceorientationabsolute', onOri);
 }
 let meT = 0; function throttleMe() { const t = Date.now(); if (t - meT > 300) { meT = t; drawMe(); } }
 
 // notice when we reach the next stop and when we leave it, so the plan moves on by itself
-let trackT = 0;
+let trackT = 0, cand = null, noJump = '', out = null, dayNow = null;
+// the app stayed open overnight: move on to the new day
+function newDay() { const t = todayStr(); if (!dayNow || t === dayNow) return; const was = selDate === dayNow || !dayObj(dayNow); dayNow = t; if (was && dayObj(t) && !TEST) selectDay(t, true); else renderDays(); }
+// The phone was in a pocket for a few stops: we stand at a later stop and the time of the earlier ones has passed, so they are behind us.
+function catchUp(date, cold) {
+  if (!me || noJump === date || (me.acc || 0) > 120) return;
+  const rows = schedule(date, { fromNow: true }).rows.filter((r) => !r.skipped), i = rows.findIndex((r) => r.isNow), now = nowMin();
+  if (i < 0) return;
+  const plan = new Map(schedule(date, {}).rows.map((r) => [r.it.uid, r])), prev = rows[i - 1]?.p; let j = -1, best = 0.15;
+  const again = cold ? rows.findIndex((r, k) => k > i && r.p === rows[i].p && plan.get(r.it.uid)?.start <= now + 5) : -1;      // back at a hotel we already used this morning
+  if (rows[i].here || km(me, rows[i].p) < 0.15) { if (again < 0 || plan.get(rows[i].it.uid).end > now - 45) return; j = again; }
+  else
+  for (let k = i + 1; k < rows.length; k++) {
+    const r = rows[k], q = plan.get(r.it.uid); if (!q || q.start > now + 90) break; if (q.end < now - 90 && plan.get(rows[k + 1]?.it.uid)?.end < now) continue;      // that was hours ago: we only pass it again
+    const d = km(me, r.p); if (d < best && !(prev && km(prev, r.p) < 0.25 && q.start > now)) { best = d; j = k; }
+    if (r.it.f && q.start > now) break;      // a booking that has not started cannot be behind us
+  }
+  if (j < 0 && cold) for (let k = i; k < rows.length - 1; k++) {      // hours in a pocket and not near any stop: trust the clock
+    const r = rows[k], q = plan.get(r.it.uid); if (!q || q.end > now - 45 || r.it.bag || r.it.f || r.p.cat === 'move' || km(me, rows[k + 1].p) > 30) break; j = k + 1;
+  }
+  if (j < 0) { cand = null; return; }
+  const gone = rows.slice(i, j).filter((r) => !r.it.done);
+  if (gone.some((r) => plan.get(r.it.uid).end > now + (r.it.bag ? -20 : 5))) return;
+  const uid = rows[j].it.uid;
+  if (!cold) { if (cand?.uid !== uid) { cand = { uid, t: Date.now() }; return; } if (Date.now() - cand.t < 170e3) return; }      // not when we only walk past it
+  cand = null; gone.forEach((r) => { r.it.done = true; }); save();
+  toast(`${gone.length} earlier stop${gone.length > 1 ? 's' : ''} marked done`, () => { noJump = date; gone.forEach((r) => { delete r.it.done; }); save(); redraw(); });
+}
 function track(force) {
   if (!me || !S || (!force && Date.now() - trackT < 10e3)) return false; trackT = Date.now();
+  const cold = Date.now() - LS.get('tm.seen', 0) > 10 * 60e3; LS.set('tm.seen', Date.now());
   const date = todayStr(); if (!S.days[date]) return false;
+  catchUp(date, cold);
   const r = schedule(date, { fromNow: true }).rows.find((x) => x.isNow); if (!r) return false;
   const it = r.it, d = km(me, r.p), acc = Math.min(me.acc || 0, 100) / 1000;
-  if (it.at == null) { if (d > (r.p.cat === 'move' ? 0.3 : 0.1) + acc) return false; it.at = nowMin(); }
-  else { if (moving || acc >= 0.1 || d < reach(it)) return false; if (nowMin() - it.at >= 5) it.done = true; else delete it.at; save(); track(true); return true; }
+  if (it.at == null) { if (d > (r.p.cat === 'move' ? 0.3 : 0.1) + acc) return false;
+    const now = nowMin(), was = cold ? schedule(date, {}).rows.find((x) => x.it.uid === it.uid)?.start : null;      // opened late: the visit did not start just now
+    it.at = was != null && was < now ? Math.max(was, now - (it.d || 0)) : now; }
+  else { if (d < reach(it)) out = null; if (moving || acc >= 0.1 || d < reach(it)) return false;
+    if (!TEST) { if (out?.uid !== it.uid) { out = { uid: it.uid, t: me.t }; return false; } if (me.t - out.t < 45e3) return false; }      // one wrong position is not leaving
+    if (nowMin() - it.at >= 5) it.done = true; else delete it.at; save(); track(true); return true; }
   save(); return true;
 }
 
@@ -549,7 +620,7 @@ function relayout() { layout(); if (!dragging) setVisible(snaps()[at], visible =
 function setVisible(v, animate = true) {
   const H = sheetH(); visible = Math.max(96, Math.min(H, v));
   sheet().classList.toggle('dragging', !animate);
-  sheet().style.transform = `translateY(${H - visible}px)`;
+  sheet().style.transform = `translateY(${H - visible}px)`; $('#sheet-body').style.paddingBottom = `${Math.round(H - visible) + 28}px`;      // the end of the list stays reachable at any height
   layout();
 }
 function snapTo(name) { at = name; if (name === 'peek') $('#sheet-body').scrollTop = 0; setVisible(snaps()[name]); }
@@ -580,19 +651,25 @@ function showTab(name) {
   if (name === 'places') renderPlaces();
   if (name === 'wallet') renderWallet();
   if (name === 'ask') renderAsk();
+  if (name === 'guide') renderGuides();
   if (visible < snaps().half - 10) snapTo('half');
   if (name === 'ask') snapTo('full');
 }
 
 /* ---------------- toast ---------------- */
-let updAsked = false; let toastT; function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2600); }
+let updAsked = false; let toastT;
+function toast(msg, undo) {
+  const t = $('#toast'), hide = () => t.classList.remove('show', 'undo'); t.textContent = msg; clearTimeout(toastT);
+  if (undo) { const b = document.createElement('button'); b.textContent = 'Undo'; b.onclick = () => { hide(); undo(); }; t.append(b); }
+  t.classList.add('show'); t.classList.toggle('undo', !!undo); toastT = setTimeout(hide, undo ? 7000 : 2600);
+}
 
 /* ---------------- days bar ---------------- */
 function renderDays() {
   const el = $('#days'); const today = todayStr();
   el.innerHTML = `<button class="trip-chip" role="tab" aria-selected="${over}" id="trip-chip"><svg><use href="#i-route"/></svg><span>Trip</span></button>` + DATA.days.map((d) => {
     const dt = new Date(d.date + 'T12:00:00');
-    return `<button class="day-chip ${d.date === today ? 'today' : ''}" role="tab" aria-selected="${!over && d.date === selDate}" data-date="${d.date}" style="--chip:${CITY[d.city].hex}" aria-label="${dateLabel(d.date)}, ${CITY[d.city].name}">
+    return `<button class="day-chip ${d.date === today ? 'today' : ''}" role="tab" aria-selected="${!over && d.date === selDate}" data-date="${d.date}" style="--chip:${CITY[d.city].color}" aria-label="${dateLabel(d.date)}, ${CITY[d.city].name}">
       <span class="wd">${d.city === 'buc' ? 'Test' : dt.toLocaleDateString('en-GB', { weekday: 'short' })}</span><span class="dn">${dt.getDate()}</span><span class="cd"></span></button>`;
   }).join('');
   for (const b of $$('.day-chip', el)) b.onclick = () => { looked = true; selectDay(b.dataset.date, true); };
@@ -660,23 +737,65 @@ const about = (m) => fmtT(Math.round(m / 5) * 5);      // an estimate is not exa
 const icon = (n) => `<svg><use href="#${n}"/></svg>`;
 const list = (a) => (a.length < 2 ? a.join('') : `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}`);
 const legText = (l) => (l.plan ? `${fmtMin(l.min)} ${l.plan.rides.map(pill).join('')}` : l.scheduled ? `${(MODE[l.mode] || MODE.transit).label}${l.mode !== 'flight' ? `, ${fmtKm(l.km)}` : ''}` : `${fmtMin(l.min)} ${(MODE[l.mode] || MODE.transit).label}, ${fmtKm(l.km)}`);
+// ferry, train or flight we travel to ourselves
+const isDeparture = (r) => r.it.f && r.it.t && r.p.cat === 'move' && !['train', 'ferry', 'flight'].includes(r.it.via);
+// the next departure: when to leave from where we are now, going straight there (only bags are picked up on the way)
+let snooze = null;
+function departure(rows) {
+  if (!me) return null;
+  const i = rows.findIndex((r) => r.isNow), j = i < 0 ? -1 : rows.findIndex((r, k) => k >= i && isDeparture(r)); if (j < 0) return null;
+  const r = rows[j], now = nowMin(), be = tmin(r.it.by || r.it.t) + (now >= 1440 ? 1440 : 0); if (be - now > 480 || km(me, r.p) < 0.35) return null;
+  const via = rows.slice(i, j).filter((x) => x.it.bag && !x.it.done); let at = me, min = 0, first = null;
+  for (const x of [...via, r]) { const k = km(at, x.p), leg = k < 0.05 ? { mode: 'walk', min: 0, km: 0 } : estimateLeg(at, x.p, k <= 1 ? 'walk' : x.it.via, x.p.c); if (leg.min == null) return null; first = first || { ...x, leg }; min += leg.min + (x === r ? 0 : x.it.d || 0); at = x.p; }
+  return { r, first, be, min, left: Math.round(be - now - min), bags: via.length > 0, between: rows.slice(i, j).filter((x) => !via.includes(x) && !x.here) };
+}
+const tone = (left) => (left < 10 ? 'bad' : left < 30 ? 'warn' : 'ok');
+const toBuy = (w) => w.buy && !S.todo?.[w.buy];
+function stripHtml(d) {
+  const no = (d.r.it.dep || '').split(' ').pop(), nt = DATA.wallet.some((w) => toBuy(w) && w.when.includes(no));
+  const t = d.left < 2 ? 'Leave now' : `Leave by ${fmtT(d.be - d.min)}`, u = d.left < 0 ? `${fmtMin(-d.left)} late` : d.left < 2 ? '' : `${fmtMin(d.left)} left`;
+  return `<button class="strip ${tone(d.left)}" id="nx-dep"><span><b>${esc(d.r.it.dep || d.r.p.n)}</b><small>${nt ? 'Ticket not bought. ' : ''}Be there ${fmtT(d.be)}${d.bags ? ', bags first' : ''}</small></span><span class="st-r"><strong>${t}</strong>${u ? `<small>${u}</small>` : ''}</span></button>`;
+}
 // what to do right now: where to go, when to leave, how long it takes, and whether the next booking is safe
-function nextHtml(rows) {
+const goBtn = (mode, id, label) => `<button class="btn accent" id="${id}">${icon(mode === 'taxi' ? 'i-car' : 'i-nav')}${mode === 'taxi' ? 'Taxi card' : label}</button>`;
+function nextHtml(rows, warn = '') {
   const i = rows.findIndex((r) => r.isNow), r = rows[i];
-  if (!r) return '<div class="next peek-end"><div class="nx-n">That was the last stop today</div></div>';
+  if (!r) return '<div class="next peek-end"><div class="nx-n">That was the last stop today</div></div>' + warn;
+  const dep = departure(rows), strip = dep ? stripHtml(dep) : '';
+  if (dep && dep.left < 10 && dep.first.it.uid !== r.it.uid && snooze !== dep.r.it.uid) {      // nothing else matters now
+    const l = dep.first.leg;
+    return `<div class="next peek-end">${strip}<button class="nx-n" data-open="${dep.first.it.uid}">${esc(dep.first.p.n)}</button>
+      <div class="nx-s">${icon((MODE[l.mode] || MODE.transit).icon)}${legText(l)}${dep.bags ? `, then ${esc(dep.r.p.n)}` : ''}</div>${dep.left < -5 && dep.r.it.plan ? `<div class="nx-b">${esc(dep.r.it.plan)}</div>` : ''}
+      <div class="nx-a">${goBtn(l.mode, 'nx-now', 'Take me there')}<button class="btn" id="nx-stay">One more stop</button></div></div>${warn}`;
+  }
   const to = rows[i + 1], b = rows.slice(i + 1).find((x) => x.it.f && x.it.t), spare = b ? Math.round(b.wait) : 0;
-  const safe = b && b.late < LATE && !b.leg?.scheduled ? `<div class="nx-b ${spare > 4 ? '' : 'close'}">${r.here && b === to ? 'Then ' : ''}${esc(b.p.n)} at ${b.it.t}${spare > 4 ? `, ${fmtMin(spare)} to spare` : ', no time to spare'}</div>` : '';
+  const safe = b && b.late < LATE && !b.leg?.scheduled && b.it.uid !== dep?.r.it.uid ? `<div class="nx-b ${spare > 4 ? '' : 'close'}">${r.here && b === to ? 'Then ' : ''}${esc(b.p.n)} at ${b.it.t}${spare > 4 ? `, ${fmtMin(spare)} to spare` : ', no time to spare'}</div>` : '';
   if (r.here) {
     const go = to && !to.leg?.scheduled;
-    return `<div class="next peek-end"><div class="nx-k">You are here</div><button class="nx-n" data-open="${r.it.uid}">${esc(r.p.n)}</button>
-      <div class="nx-s">${!r.it.d ? '' : r.end <= nowMin() ? 'Time to move on. ' : `Until about ${about(r.end)}. `}${!to ? 'Last stop today' : to === b && safe ? '' : `Then ${esc(to.p.n)}`}</div>${safe}
-      ${to ? `<div class="nx-a"><button class="btn accent" id="nx-on">${go ? `${icon('i-nav')}Go to the next stop` : 'Done here'}</button></div>` : ''}</div>`;
+    return `<div class="next peek-end">${strip}${warn}<div class="nx-k">You are here</div><button class="nx-n" data-open="${r.it.uid}">${esc(r.p.n)}</button>
+      <div class="nx-s">${r.it.f && r.start > nowMin() ? `${esc(r.it.x && r.it.x.length < 32 ? r.it.x : 'Starts')} at ${r.it.t}. ` : !r.it.d && r.start > nowMin() + 5 ? `The day starts at ${fmtT(r.start)}. ` : !r.it.d ? '' : r.end <= nowMin() ? 'Time to move on. ' : `Until about ${about(r.end)}. `}${!to ? 'Last stop today' : to === b && safe ? '' : `Then ${esc(to.p.n)}`}</div>${safe}
+      ${to ? `<div class="nx-a">${go ? goBtn('', 'nx-on', 'Go to the next stop') : '<button class="btn accent" id="nx-on">Done here</button>'}</div>` : ''}</div>`;
   }
   const l = r.leg, t = tmin(r.it.t), leave = r.it.f && r.wait > 2 && l?.min != null ? r.arrive + r.wait - l.min : null;
   const how = !l ? '' : l.scheduled ? `By ${(MODE[l.mode] || MODE.transit).label}` : l.min < 1 ? 'You are almost there' : `${icon((MODE[l.mode] || MODE.transit).icon)}${legText(l)}`;
-  return `<div class="next peek-end"><div class="nx-k">${r.it.f ? `Next, at ${r.it.t}` : 'Next'}</div><button class="nx-n" data-open="${r.it.uid}">${esc(r.p.n)}</button>
-    <div class="nx-s">${how}</div><div class="nx-s"><b>${leave != null ? `Leave by ${fmtT(leave)}` : `There about ${about(r.arrive ?? t)}`}</b></div>${r.it.f ? '' : safe}
-    <div class="nx-a">${l?.scheduled ? '<button class="btn accent" id="nx-tk">Open tickets</button>' : `<button class="btn accent" id="nx-go">${icon('i-nav')}Take me there</button>`}<button class="btn" id="nx-done">Done</button></div></div>`;
+  return `<div class="next peek-end">${strip}${warn}<div class="nx-k">${r.it.f ? `Next, at ${r.it.t}` : 'Next'}</div><button class="nx-n" data-open="${r.it.uid}">${esc(r.p.n)}</button>
+    <div class="nx-s">${how}</div><div class="nx-s"><b>${leave != null ? `${dep?.r.it.uid === r.it.uid ? 'Best to leave at' : 'Leave by'} ${fmtT(leave)}` : `There about ${about(r.arrive ?? t)}`}</b></div>${r.it.f ? '' : safe}
+    <div class="nx-a">${l?.scheduled ? '<button class="btn accent" id="nx-tk">Open tickets</button>' : goBtn(l?.mode, 'nx-go', 'Take me there')}<button class="btn" id="nx-done">Done</button></div></div>`;
+}
+// free time before the next booking: places of the trip that really fit, with the way there and back
+function freeHtml(rows) {
+  const i = rows.findIndex((r) => r.isNow), r = rows[i], b = r && rows.slice(i + (r.here ? 1 : 0)).find((x) => x.it.f && x.it.t), now = nowMin(); if (!b || !me) return '';
+  const gap = Math.round(b.wait - Math.max(0, b.late)); if (now < 420 || now > 1410 || gap < 45 || b.start - now > 600) return '';
+  const base = r.here ? r.p : me, inDay = new Set(rows.map((x) => x.it.p)), used = new Set(DATA.days.flatMap((d) => (S.days[d.date] || []).filter((x) => !off(x)).map((x) => x.p)));
+  const parked = new Map((S.days[selDate] || []).filter((x) => off(x) && !x.done).map((x) => [x.p, x])), day = selDate, list = [];
+  for (const [id, p] of Object.entries(allPlaces())) {
+    if (inDay.has(id) || (used.has(id) && !parked.has(id)) || !['eat', 'drink', 'see', 'relax'].includes(p.cat) || (p.tags || []).includes('booked') || km(base, p) > 4) continue;
+    const d = parked.get(id)?.d || (p.cat === 'see' ? 30 : 45), a = estimateLeg(base, p, km(base, p) <= 1.2 ? 'walk' : null, p.c), c = estimateLeg(p, b.p, km(p, b.p) <= 1.2 ? 'walk' : null, b.p.c), from = Math.max(now, r.here ? r.end : now) + (a.min || 0);
+    if ((a.min || 0) > 25 || (a.min || 0) + d + (c.min || 0) > gap - 5 || (tmin(p.open) != null && from < tmin(p.open)) || shutNote(p, day, from, from + d)) continue;
+    list.push({ id, p, a, d, back: from + d + (c.min || 0), w: (a.min || 0) + (c.min || 0) - (parked.has(id) ? 15 : 0) });
+  }
+  if (!list.length) return '';
+  return `<div class="free"><h3>${fmtMin(gap)} free before ${esc(b.p.n)}</h3>${list.sort((x, y) => x.w - y.w).slice(0, 3).map((x) => `<div class="mrow"><button class="mb" data-place="${esc(x.id)}"><span class="n">${esc(x.p.n)}</span><span class="s">${CAT[x.p.cat]}, ${fmtMin(x.a.min || 0)} ${(MODE[x.a.mode] || MODE.transit).label}. ${fmtMin(x.d)} there, at ${esc(b.p.n)} by ${about(x.back)}</span></button><button class="btn small" data-free="${esc(x.id)}" data-d="${x.d}" aria-label="Add ${esc(x.p.n)}">Add</button></div>`).join('')}</div>`;
 }
 function fitHtml(late, isToday) {
   const a = fitAdvice(selDate), r = late[0];
@@ -693,8 +812,10 @@ function renderDay() {
   const act = rows.filter((r) => !r.skipped), parked = rows.filter((r) => r.skipped), nowI = act.findIndex((r) => r.isNow);
   const walkKm = act.reduce((s, r) => s + (r.leg?.mode === 'walk' ? r.leg.km : 0), 0), keys = act.filter((r, i) => i && r.it.f && r.it.t);
   const head = `<div class="day-head"><div><h2>${esc(d.title)}</h2><div class="sub">${dateLabel(selDate)}, ${CITY[d.city].name}. ${act.length} stops, ${fmtKm(walkKm)} on foot</div></div><button class="btn small" id="b-edit">Change</button></div>`;
-  let html = isToday ? `${nextHtml(schedule(selDate, { fromNow: true }).rows.filter((r) => !r.skipped))}${warn}${head}`
-    : `<div class="peek-end">${head}${keys.length ? `<div class="keys"><span class="kh">Be on time</span>${keys.map((r) => `<span><b>${r.it.t}</b>${esc(r.p.n)}</span>`).join('')}</div>` : ''}</div>${warn}`;
+  const live = isToday ? schedule(selDate, { fromNow: true }).rows.filter((r) => !r.skipped) : null, dep = live && departure(live);
+  const news = S.news?.[selDate] ? `<div class="warnbar news"><b>There is a newer plan for this day</b><span>You changed this day, so your version was kept. Booked times are already corrected.</span><button class="btn small accent" id="b-new">Use the new plan</button><button class="btn small" id="b-mine">Keep mine</button></div>` : '';
+  let html = isToday ? `${nextHtml(live, dep && dep.left < 0 && late[0]?.it.uid === dep.r.it.uid && !fitAdvice(selDate).names.length ? '' : warn)}${news}${late.length ? '' : freeHtml(live)}${head}`
+    : `<div class="peek-end">${head}${keys.length ? `<div class="keys"><span class="kh">Be on time</span>${keys.map((r) => `<span><b>${r.it.t}</b>${esc(r.p.n)}</span>`).join('')}</div>` : ''}</div>${news}${warn}`;
   html += `<div class="line ${selDate > todayStr() ? 'plan' : ''}">`; let part = '';
   const hide = isToday && !showPast && nowI > 0 ? nowI : 0;
   if (isToday && nowI > 0) html += `<button class="behind" id="b-past" aria-expanded="${showPast}">${showPast ? 'Hide' : 'Show'} ${nowI} earlier stop${nowI > 1 ? 's' : ''}</button>`;
@@ -712,17 +833,33 @@ function renderDay() {
   const item = (uid) => S.days[selDate].find((x) => x.uid === uid), openStop = (uid) => { const it = item(uid); selUid = it.uid; drawDay(); openPlace(it.p, { date: selDate, uid: it.uid }); };
   $('#b-edit').onclick = openEdit;
   if ($('#b-past')) $('#b-past').onclick = () => { showPast = !showPast; renderDay(); };
+  if ($('#b-new')) { $('#b-new').onclick = () => { const was = S.days[selDate], d = selDate; S.days[d] = carryTicks(was, freshState().days[d]); delete S.news[d]; save(); redraw(); toast('New plan loaded', () => { S.days[d] = was; S.news = { ...S.news, [d]: 1 }; save(); redraw(); }); }; $('#b-mine').onclick = () => { delete S.news[selDate]; save(); redraw(); }; }
   if ($('#b-fit')) $('#b-fit').onclick = () => { const ch = makeFit(selDate); if (ch.length) toast(`Moved to If there's time: ${list(ch)}`); redraw(); };
-  if ($('#nx-go')) $('#nx-go').onclick = () => openLeg(selDate, act[nowI]?.it.uid ?? S.days[selDate].find((x) => !x.done && !off(x))?.uid, true);
+  const goTo = (r) => { if (r?.leg?.mode === 'taxi') openDriver(r.p, r); else if (r) openLeg(selDate, r.it.uid, true); };
+  if ($('#nx-go')) $('#nx-go').onclick = () => goTo(live.find((x) => x.isNow));
+  if ($('#nx-stay')) $('#nx-stay').onclick = () => { snooze = dep.r.it.uid; renderDay(); };
+  if ($('#nx-now')) $('#nx-now').onclick = () => {      // straight to the departure: what lies between goes to If there's time
+    const cut = dep.between, now = live.find((x) => x.isNow && x.here), t = dep.first, gone = now && now.it.uid !== t.it.uid && !now.it.bag ? now.it : null;
+    cut.forEach((x) => { x.it.skip = true; }); if (gone) gone.done = true; save(); redraw();
+    if (cut.length) toast(`Left out ${cut.length} stop${cut.length > 1 ? 's' : ''}`, () => { cut.forEach((x) => { delete x.it.skip; }); save(); redraw(); });
+    if (t.leg.mode === 'taxi') openDriver(t.p, { ...t, from: me }); else directionsTo(t.p, true);
+  };
+  if ($('#nx-dep')) $('#nx-dep').onclick = () => { const x = dep.r; openPlace(x.it.p, { date: selDate, uid: x.it.uid }); };
+  for (const b of $$('[data-place]', el)) b.onclick = () => openPlace(b.dataset.place);
+  for (const b of $$('[data-free]', el)) b.onclick = () => {
+    const id = b.dataset.free, a = S.days[selDate], old = a.find((x) => x.p === id && off(x)); if (old) addBack(selDate, old.uid);
+    else { const it = { p: id, d: +b.dataset.d, uid: newUid() }, cur = live.find((x) => x.isNow), k = a.indexOf(cur.it) + (cur.here ? 1 : 0); a.splice(k, 0, it); save(); }
+    redraw(); toast(`${P(id).n} is in the plan`);
+  };
   if ($('#nx-tk')) $('#nx-tk').onclick = () => showTab('wallet');
   const finish = () => { const r = schedule(selDate, { fromNow: true }).rows.find((x) => x.isNow); if (r) { r.it.done = true; save(); } redraw(); return schedule(selDate, { fromNow: true }).rows.find((x) => x.isNow); };
-  if ($('#nx-done')) $('#nx-done').onclick = finish;
-  if ($('#nx-on')) $('#nx-on').onclick = () => { const n = finish(); if (n?.leg && !n.leg.scheduled && n.leg.km > 0.03) openLeg(selDate, n.it.uid, true); };
+  if ($('#nx-done')) $('#nx-done').onclick = () => { const it = live.find((x) => x.isNow)?.it; finish(); if (it) toast(`${P(it.p).n} is done`, () => { delete it.done; save(); redraw(); }); };
+  if ($('#nx-on')) $('#nx-on').onclick = () => { const n = finish(); if (n?.leg && !n.leg.scheduled && n.leg.km > 0.03) goTo(n); };
   for (const b of $$('[data-open]', el)) b.onclick = () => openStop(b.dataset.open);
   for (const b of $$('.stop .body, .mrow .mb', el)) b.onclick = () => openStop(b.dataset.uid);
   for (const b of $$('[data-add]', el)) b.onclick = () => { const n = P(item(b.dataset.add).p).n; addBack(selDate, b.dataset.add); redraw(); toast(`${n} is in the plan`); };
   for (const b of $$('.leg .info', el)) b.onclick = () => openLeg(selDate, b.dataset.leg);
-  for (const b of $$('.stop .chk', el)) b.onclick = () => { const it = item(b.dataset.uid); it.done = !it.done; if (!it.done) delete it.at; save(); redraw(); };
+  for (const b of $$('.stop .chk', el)) b.onclick = () => { const it = item(b.dataset.uid); it.done = !it.done; if (!it.done) { delete it.done; delete it.at; } save(); redraw(); };
 }
 function openEdit() {
   const isToday = selDate === todayStr(), row = (id, t, sub) => `<button class="erow" id="${id}"><b>${t}</b><small>${sub}</small></button>`;
@@ -741,6 +878,7 @@ function stopHtml(r, n, last) {
   const cls = ['stop', it.f ? 'fixed' : '', it.done ? 'done' : '', r.past ? 'past' : '', r.isNow ? 'cur' : '', last ? 'last' : ''].join(' ');
   if (r.late >= LATE && !r.past) meta.push(`<span class="late">Planned for ${it.t}, ${fmtMin(r.late)} too late</span>`);
   else if (it.f && r.wait > 9 && !it.done && !r.past && !r.leg?.scheduled) meta.push(`<span class="wait">${fmtMin(r.wait)} free before this</span>`);
+  if (r.shut && !it.done && !r.past) meta.push(`<span class="${r.shut.bad ? 'late' : 'soon'}">${r.shut.t}</span>`);
   if (it.x) meta.push(esc(it.x));
   return `<div class="${cls}"><span class="time">${r.past ? it.t || '' : it.f && r.late < LATE ? fmtT(r.start) : about(r.start)}<small>${it.d ? fmtMin(it.d) : ''}</small></span><span class="rail"><span class="dot">${n}</span></span>
     <button class="body" data-uid="${it.uid}"><span class="name">${esc(p.n)}${it.f ? icon('i-lock') : ''}</span>${meta.map((m) => `<span class="meta">${m}</span>`).join('')}</button>
@@ -756,7 +894,7 @@ function legHtml(r) {
 function guard() { if (!history.state?.ui) history.pushState({ ui: 1 }, ''); }
 window.addEventListener('popstate', () => {
   if (!S) return; const open = () => NAV?.nav || !$('#search').hidden || !$('#driver').hidden || !$('#detail').hidden || NAV?.route;
-  if (!$('#driver').hidden) $('#driver').hidden = true; else if (!$('#search').hidden) closeSearch(); else if (NAV?.nav) NAV.end(); else if (!$('#detail').hidden) closeCard(); else if (NAV?.route) NAV.close();
+  if (!$('#driver').hidden) hideBig(); else if (!$('#search').hidden) closeSearch(); else if (NAV?.nav) NAV.end(); else if (!$('#detail').hidden) closeCard(); else if (NAV?.route) NAV.close();
   if (open()) guard();
 });
 function openCard(html) { guard(); const c = $('#detail'); c.innerHTML = `<div class="grab"></div>${html}`; c.hidden = false; $('#overlay').hidden = false; c.scrollTop = 0; }
@@ -771,7 +909,8 @@ function openPlace(id, ctx) {
   const kv = [];
   if (p.book) kv.push(`<div><span>Booking</span>${esc(p.book)}</div>`);
   if (p.addr) kv.push(`<div><span>Address</span>${esc(p.addr)}</div>`);
-  if (p.open) kv.push(`<div><span>Opens</span>${esc(p.open)}</div>`);
+  if (p.open || p.close || p.off != null) kv.push(`<div><span>Hours</span>${[p.open && p.close ? `${p.open} to ${p.close}` : p.open ? `Opens ${p.open}` : p.close ? `Closes ${p.close}` : '', p.off != null ? `Closed on ${DAYS[p.off]}` : ''].filter(Boolean).join('. ')}</div>`);
+  if (p.pick) kv.push(`<div><span>Taxi pickup</span>${esc(p.pick)}</div>`);
   if (it?.x) kv.push(`<div><span>Plan note</span>${esc(it.x)}</div>`);
   let html = `<h3>${esc(p.n)}</h3>${p.zh && p.zh !== p.n ? `<div class="zhname zh">${esc(p.zh)}</div>` : ''}<div class="tagrow">${tags.join('')}</div>
     ${p.note ? `<p>${esc(p.note)}</p>` : ''}<div class="kv">${kv.join('')}</div>
@@ -779,7 +918,7 @@ function openPlace(id, ctx) {
     <div class="actions">
       <button class="btn accent" id="c-route"><svg><use href="#i-route"/></svg>Directions</button>
       ${me && dist < 120 ? `<button class="btn" id="c-start">${icon('i-nav')}Start now</button>` : ''}
-      ${p.zh ? '<button class="btn" id="c-driver">Driver card</button>' : ''}
+      ${p.cat === 'move' && p.c === 'ist' ? '' : '<button class="btn" id="c-driver">Taxi card</button>'}
       ${p.tel ? `<a class="btn" href="tel:${esc(p.tel.replace(/[^+\d]/g, ''))}"><svg><use href="#i-phone"/></svg>Call</a>` : ''}
       <button class="btn" id="c-map">Show on map</button>
       <button class="btn" id="c-ask">${icon('i-sparkle')}Ask AI</button>
@@ -815,7 +954,7 @@ function openPlace(id, ctx) {
     const mv = (dir) => { const arr = S.days[ctx.date]; const i = arr.indexOf(it); let j = i + dir; while (arr[j] && off(arr[j])) j += dir; if (j < 0 || j >= arr.length) return; [arr[i], arr[j]] = [arr[j], arr[i]]; upd(); toast(`Now stop ${arr.filter((x) => !off(x)).indexOf(it) + 1}`); };
     $('#e-up').onclick = () => mv(-1); $('#e-dn').onclick = () => mv(1);
     $('#e-skip').onclick = () => { it.skip = true; upd(); closeCard(); toast(`${p.n} moved to If there's time`); };
-    $('#e-del').onclick = () => { S.days[ctx.date] = S.days[ctx.date].filter((x) => x !== it); upd(); closeCard(); };
+    $('#e-del').onclick = () => { const was = S.days[ctx.date]; S.days[ctx.date] = was.filter((x) => x !== it); upd(); closeCard(); toast(`${p.n} deleted`, () => { S.days[ctx.date] = was; save(); redraw(); }); };
   } else {
     $('#a-add').onclick = () => {
       if (POI[id] && !S.places[id]) { const { kind, osm, det, ...keep } = POI[id]; S.places[id] = { ...keep, custom: 1 }; }
@@ -825,12 +964,29 @@ function openPlace(id, ctx) {
     };
   }
 }
-function openDriver(p) {
-  const el = $('#driver');
-  el.innerHTML = `<div class="small">Please take us to</div><div class="big zh">${esc(p.zh)}</div><div class="small">${esc(p.n)}${p.addr ? `<br>${esc(p.addr)}` : ''}</div><button class="btn" id="d-close">Close</button>`;
-  el.hidden = false; $('#d-close').onclick = () => { el.hidden = true; };
+// one screen for the taxi: big local text for the driver on white, our own notes below
+const SAY = { gz: '请送我们到', sz: '请送我们到', hk: '唔該，請送我們到', mo: '請送我們到', ist: 'Lütfen bizi buraya götürün', buc: 'Vă rog, duceți-ne la' };
+// meter price: [currency, start, km in the start, per km]. Guangzhou 2024 tariff, Shenzhen 2.7, Hong Kong Jul 2024, Macau Feb 2024. No Istanbul: prices change too often
+const METER = { gz: ['RMB', 12, 3, 2.6], sz: ['RMB', 10, 2, 2.7], hk: ['HKD', 29, 2, 10.5], mo: ['MOP', 21, 1.6, 9.1] };
+function fare(p, leg) { const m = METER[p.c]; if (!m || !leg?.km) return ''; const k = leg.exact ? leg.km : leg.km * 1.3, f = m[1] + Math.max(0, k - m[2]) * m[3]; return `About ${m[0]} ${Math.round(f * 0.95 / 5) * 5}-${Math.round(f * 1.35 / 5) * 5} on the meter`; }
+let awake = null;
+async function stayAwake(on) { try { if (on) awake = await navigator.wakeLock?.request('screen'); else { await awake?.release(); awake = null; } } catch { /* the screen dims as usual */ } }
+function big(html) { const el = $('#driver'); guard(); el.innerHTML = html; el.hidden = false; el.scrollTop = 0; stayAwake(true); const x = $('#d-close'); if (x) { x.onclick = hideBig; x.focus({ preventScroll: true }); } }
+function hideBig() { $('#driver').hidden = true; stayAwake(false); }
+function openDriver(p, row) {
+  const leg = row?.leg || (me && km(me, p) < 120 ? estimateLeg(me, p, 'taxi', p.c) : null), [name, rest] = p.zh ? [p.zh.split('（')[0], (p.zh.match(/（(.+)）/) || [])[1]] : [p.n, p.addr], from = row?.from, near = from && Object.values(DATA.places).find((q) => q.pick && km(from, q) < 0.6);
+  const cn = p.c === 'gz' || p.c === 'sz', facts = [leg?.min ? `${fmtMin(leg.min)}, ${fmtKm(leg.km)}` : '', p.fare || fare(p, leg)].filter(Boolean).join('. ');
   closeCard();
+  big(`<div class="d-say zh">${SAY[p.c] || SAY.ist}</div><div class="big zh">${esc(name)}</div>${rest ? `<div class="d-ad zh">${esc(rest)}</div>` : ''}
+    <div class="d-us">${p.zh ? `<b>${esc(p.n)}</b>` : ''}${p.zh && p.addr ? `<span>${esc(p.addr)}</span>` : ''}${near ? `<span>Pickup: ${esc(near.pick)}</span>` : ''}${facts ? `<span>${facts}</span>` : ''}${cn ? '<span>DiDi is inside Alipay: paste the address there</span>' : ''}</div>
+    <div class="d-act"><button class="btn" id="d-copy">Copy address</button>${p.tel ? `<a class="btn" href="tel:${esc(p.tel.replace(/[^+\d]/g, ''))}">Call them</a>` : `<a class="btn" href="${goUrl(p, 'taxi')}" target="_blank" rel="noopener">${appName(p)}</a>`}<button class="btn" id="d-map">Follow on the map</button><button class="btn dark" id="d-close">Close</button></div>`);
+  $('#d-copy').onclick = () => navigator.clipboard?.writeText(p.zh ? `${name}${rest ? ` ${rest}` : ''}` : `${p.n}, ${p.addr || CITY[p.c].name}`).then(() => { $('#d-copy').textContent = 'Copied'; }, () => {});
+  $('#d-map').onclick = () => { hideBig(); if (me && km(me, p) < 120) NAV.open({ to: p, from: 'me', mode: 'taxi', date: row ? selDate : todayStr(), uid: row?.it?.uid }); else flyToWgs(p.lat, p.lon, 15); };
 }
+// any words to hold up to a shop assistant, waiter or pharmacist
+function showWords(zh, en) { big(`<div class="big zh">${esc(zh)}</div><div class="d-us"><span>${esc(en)}</span></div><div class="d-act"><button class="btn dark" id="d-close">Close</button></div>`); }
+function openQr(w) { big(`<div class="d-us"><b>${esc(w.title)}</b><span>${esc(niceDate(w.when))}</span></div><img class="d-qr" alt="QR code ${esc(w.code)}" src="${DATA.qr[w.qr]}"><div class="d-us"><span>Order ${esc(w.ref)}</span><span>Code ${esc(w.code)}</span></div><div class="d-act"><button class="btn dark" id="d-close">Close</button></div>`); }
+const niceDate = (t) => String(t || '').replace(/(\d{4}-\d\d-\d\d) /, (m, d) => `${dateLabel(d)}, `);
 
 /* ---------------- places pane ---------------- */
 let pFilter = { q: '', c: null, cat: null };
@@ -854,7 +1010,7 @@ function renderPlaceList() {
   let list = Object.entries(allPlaces()).map(([id, p]) => ({ id, p, dist: me ? km(me, p) : null }));
   if (pFilter.c) list = list.filter((x) => x.p.c === pFilter.c);
   if (pFilter.cat) list = list.filter((x) => x.p.cat === pFilter.cat);
-  if (pFilter.q) list = list.filter((x) => `${x.p.n} ${x.p.zh || ''} ${x.p.note || ''} ${(x.p.tags || []).join(' ')}`.toLowerCase().includes(pFilter.q));
+  if (pFilter.q) list = list.filter((x) => `${x.p.n} ${x.p.zh || ''} ${x.p.note || ''} ${wordsOf(x.p)}`.toLowerCase().includes(pFilter.q));
   const order = Object.keys(CITY);
   list.sort((a, b) => (a.dist != null && b.dist != null ? a.dist - b.dist : order.indexOf(a.p.c) - order.indexOf(b.p.c)));
   $('#p-list').innerHTML = list.map(({ id, p, dist }) => `<button class="prow" data-id="${id}"><i style="--c:${CITY[p.c].hex}"></i><span><div class="n">${esc(p.n)}</div><div class="s">${CAT[p.cat] || ''}${p.note ? `, ${esc(p.note.slice(0, 60))}${p.note.length > 60 ? '...' : ''}` : ''}</div></span><span class="d">${dist != null ? fmtKm(dist) : ''}</span></button>`).join('') || '<p class="ask-empty">No places match</p>';
@@ -864,18 +1020,58 @@ function renderPlaceList() {
 /* ---------------- wallet ---------------- */
 function renderWallet() {
   const el = $('#pane-wallet'); const W = DATA.wallet;
-  const tickets = W.filter((w) => w.qr).map((w) => `<div class="ticket"><div class="t-main"><div class="t-title">${esc(w.title)}</div><div class="t-when">${esc(w.when)}</div><div class="t-when">${esc(w.where || '')}</div>
+  const td = todayStr(), on = DATA.days.some((d) => d.date === td), mins = nowMin();
+  const passed = (w) => w.day && (td > w.day || (td === w.day && w.till && mins > tmin(w.till) + (tmin(w.till) < 360 ? 1440 : 0) + 30));
+  const tickets = W.filter((w) => w.qr).sort((a, b) => !!passed(a) - !!passed(b)).map((w) => `<div class="ticket ${passed(w) ? 'gone' : ''}"><div class="t-main"><div class="t-title">${esc(w.title)}</div><div class="t-when">${esc(niceDate(w.when))}</div><div class="t-when">${esc(w.where || '')}</div>
     <div class="t-code">Order <b>${esc(w.ref)}</b><br>Code <b>${esc(w.code)}</b></div><div class="t-when">${esc(w.paid ? `Paid ${w.paid}` : '')}</div></div>
-    <div class="t-qr"><img alt="QR code ${esc(w.code)}" src="${DATA.qr[w.qr]}"></div></div>`).join('');
-  const row = (w) => `<div class="wrow"><div class="a">${esc(w.title)}</div><div class="b">${esc(w.when || '')}</div><div class="c ${/NOT BOOKED/.test(w.ref) ? 'alert' : ''}">${esc(w.ref)}${w.note ? `. ${esc(w.note)}` : ''}</div>${w.tel ? `<a class="b" href="tel:${esc(w.tel.replace(/[^+\d]/g, ''))}">${esc(w.tel)}</a>` : ''}</div>`;
+    <button class="t-qr" data-qr="${w.k}" aria-label="Show the QR code full screen: ${esc(w.title)}"><img alt="" src="${DATA.qr[w.qr]}"><span>Tap to enlarge</span></button></div>`).join('');
+  const row = (w) => `<div class="wrow"><div class="a">${esc(w.title)}</div><div class="b">${esc(w.when || '')}</div><div class="c ${toBuy(w) ? 'alert' : ''}">${w.buy && !toBuy(w) ? 'Bought. The ticket is in the Trip.com app, the passport opens the gate' : `${esc(w.ref)}${w.note ? `. ${esc(w.note)}` : ''}`}</div>${w.tel ? `<a class="b" href="tel:${esc(w.tel.replace(/[^+\d]/g, ''))}">${esc(w.tel)}</a>` : ''}</div>`;
   const grp = (pre) => W.filter((w) => !w.qr && w.k.startsWith(pre)).map(row).join('');
+  const today = on ? W.filter((w) => w.day && !passed(w) && (w.out ? w.day <= td && td <= w.out : w.day === td)) : [];
   const all = [...(DATA.todo || [])].sort((a, b) => !!S.todo?.[a.id] - !!S.todo?.[b.id] || a.by.localeCompare(b.by)), apps = all.filter((t) => t.g === 'app'), jobs = all.filter((t) => t.g !== 'app'), left = (l) => l.filter((t) => !S.todo?.[t.id]).length;
   const rows = (l) => l.map((t) => {
     const done = S.todo?.[t.id], late = !done && t.by < todayStr();
     return `<div class="todo ${done ? 'done' : ''}"><button class="chk" data-t="${t.id}" aria-pressed="${!!done}" aria-label="${done ? 'Mark not done' : 'Mark done'}: ${esc(t.x)}"><svg><use href="#i-check"/></svg></button><div><div class="a">${esc(t.x)}</div>${t.s ? `<div class="b">${esc(t.s)}</div>` : ''}${t.u ? `<a class="b get" href="https://play.google.com/store/apps/details?id=${esc(t.u)}" target="_blank" rel="noopener">Open in Google Play</a>` : `<div class="b ${late ? 'late' : ''}">${late ? 'Was due' : 'By'} ${dateLabel(t.by)}</div>`}</div></div>`;
   }).join('');
-  el.innerHTML = `${tickets}<div class="section-h" id="w-todo">To do, ${left(jobs)} left</div>${rows(jobs)}<div class="section-h">Apps to install, ${left(apps)} left</div>${rows(apps)}<div class="section-h">Train</div>${grp('t')}<div class="section-h">Flights</div>${grp('f')}<div class="section-h">Hotels</div>${grp('h')}<div class="section-h">Reservations</div>${grp('r')}<div class="section-h">Money and costs</div>${grp('m')}`;
-  for (const b of $$('.todo .chk', el)) b.onclick = () => { S.todo = { ...S.todo, [b.dataset.t]: !S.todo?.[b.dataset.t] }; save(); renderWallet(); };
+  const cutoff = ymd(new Date(clock().getTime() - 3 * 864e5)), old = on ? jobs.filter((t) => S.todo?.[t.id] || t.by < cutoff) : [], now = jobs.filter((t) => !old.includes(t));
+  const lists = `<div class="section-h" id="w-todo">To do, ${left(now)} left</div>${rows(now)}${old.length ? `<details class="edit"><summary>Earlier, ${old.length}${icon('i-down')}</summary>${rows(old)}</details>` : ''}<div class="section-h">Apps to install, ${left(apps)} left</div>${rows(apps)}`;
+  el.innerHTML = `${today.length ? `<div class="section-h">Today</div>${today.map((w) => (w.qr ? '' : row(w))).join('')}` : ''}${on ? tickets : `${lists}<div class="section-h">Tickets</div>${tickets}`}${on ? lists : ''}<div class="section-h">Train</div>${grp('t')}<div class="section-h">Flights</div>${grp('f')}<div class="section-h">Hotels</div>${grp('h')}<div class="section-h">Reservations</div>${grp('r')}<div class="section-h">Money and costs</div>${grp('m')}`;
+  for (const b of $$('[data-qr]', el)) b.onclick = () => openQr(W.find((w) => w.k === b.dataset.qr));
+  for (const b of $$('.todo .chk', el)) b.onclick = () => { S.todo = { ...S.todo, [b.dataset.t]: !S.todo?.[b.dataset.t] }; save(); renderWallet(); renderDay(); };
+}
+
+/* ---------------- guides: what to buy, take, show and know, all offline ---------------- */
+let guide = null, gCity = null;
+const gList = () => DATA.guides || [];
+const anchor = (g, i, j) => `${g.id}-${i}-${j}`;
+function guideHits(q) {
+  const out = [];
+  for (const g of gList()) if (g.title.toLowerCase().includes(q)) out.push({ id: g.id, title: 'Guide', n: g.title, at: '', r: -1 });
+  for (const g of gList()) g.sec.forEach((s, i) => (s.items || []).forEach((x, j) => { if (`${x.n} ${x.zh || ''} ${x.s || ''}`.toLowerCase().includes(q)) out.push({ id: g.id, title: g.title, n: x.n, at: anchor(g, i, j), r: x.n.toLowerCase().includes(q) ? 0 : 1 }); }));
+  return out.sort((a, b) => a.r - b.r).slice(0, 3);
+}
+function openGuide(id, at) { guide = id; gCity = null; showTab('guide'); snapTo('full'); if (at) { const e = document.getElementById(at); if (e) { e.scrollIntoView({ block: 'center' }); e.classList.add('hit'); } } }
+function renderGuides() {
+  const el = $('#pane-guide'), g = gList().find((x) => x.id === guide); $('#sheet-body').scrollTop = 0;
+  if (!g) {
+    el.innerHTML = `<div class="g-list">${gList().map((x) => `<button class="g-row" data-g="${x.id}"><span><b>${esc(x.title)}</b><small>${esc(x.sub)}</small></span>${icon('i-down')}</button>`).join('')}</div>`;
+    for (const b of $$('[data-g]', el)) b.onclick = () => { guide = b.dataset.g; gCity = null; renderGuides(); snapTo('full'); };
+    return;
+  }
+  const cities = [...new Set(g.sec.flatMap((s) => s.c || []))], day = dayObj(selDate)?.city; if (cities.length > 1 && !gCity) gCity = cities.includes(day) ? day : 'all';
+  const show = (s) => !s.c || cities.length < 2 || gCity === 'all' || [].concat(s.c).includes(gCity), ticks = S.tick || {};
+  el.innerHTML = `<div class="g-head"><button class="g-back" id="g-back" aria-label="All guides">${icon('i-down')}</button><h2>${esc(g.title)}</h2></div>
+    ${cities.length > 1 ? `<div class="chips">${[['all', 'All'], ...cities.map((c) => [c, CITY[c].name])].map(([k, n]) => `<button class="chip" data-c="${k}" aria-pressed="${gCity === k}">${n}</button>`).join('')}</div>` : ''}
+    ${g.lead ? `<p class="g-lead">${esc(g.lead)}</p>` : ''}
+    ${g.sec.map((s, i) => (show(s) ? `<section><h3>${esc(s.h)}</h3>${s.p ? `<p>${esc(s.p)}</p>` : ''}${(s.items || []).map((x, j) => {
+    const id = anchor(g, i, j);
+    return `<div class="g-item ${ticks[id] ? 'done' : ''}" id="${id}">${s.tick ? `<button class="chk" data-tick="${id}" aria-pressed="${!!ticks[id]}" aria-label="${esc(s.tick)}: ${esc(x.n)}">${icon('i-check')}</button>` : ''}<div class="g-tx"><div class="a">${esc(x.n)}${x.v ? `<span class="v ${x.v[0]}">${esc(x.v[1])}</span>` : ''}</div>${x.pr ? `<div class="g-pr">${esc(x.pr)}</div>` : ''}${x.s ? `<div class="b">${esc(x.s)}</div>` : ''}${x.zh ? `<button class="g-zh zh" data-say="${esc(x.zh)}" data-en="${esc(x.n)}">${esc(x.zh)}<small>Show</small></button>` : ''}${x.tel ? `<a class="g-tel" href="tel:${esc(x.tel.replace(/[^+\d]/g, ''))}">${icon('i-phone')}${esc(x.tel)}</a>` : ''}${x.p && P(x.p) ? `<button class="g-tel" data-place="${esc(x.p)}">${icon('i-near')}On the map</button>` : ''}</div></div>`;
+  }).join('')}</section>` : '')).join('')}`;
+  $('#g-back').onclick = () => { guide = null; renderGuides(); };
+  for (const b of $$('[data-c]', el)) b.onclick = () => { gCity = b.dataset.c; renderGuides(); };
+  for (const b of $$('[data-say]', el)) b.onclick = () => showWords(b.dataset.say, b.dataset.en);
+  for (const b of $$('[data-place]', el)) b.onclick = () => openPlace(b.dataset.place);
+  for (const b of $$('[data-tick]', el)) b.onclick = () => { const k = b.dataset.tick, v = !S.tick?.[k]; S.tick = { ...S.tick, [k]: v }; save(); b.setAttribute('aria-pressed', v); b.closest('.g-item').classList.toggle('done', v); };
 }
 
 /* ---------------- settings ---------------- */
@@ -895,7 +1091,7 @@ function openSettings() {
   $('#s-test').onclick = () => { if (TEST) { closeCard(); endTest(); } else openTest(); };
   $('#s-ai').onclick = () => { closeCard(); showTab('ask'); renderAsk(true); };
   $('#s-exp').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' })); a.download = `trip-plan-${todayStr()}.json`; a.click(); };
-  $('#s-reset').onclick = () => { if (confirm('Reset every day to the original plan?')) { S = freshState(); save(); closeCard(); selectDay(selDate, true); } };
+  $('#s-reset').onclick = () => { if (confirm('Put every day back to the original plan? Your to-dos and saved places stay.')) { S = { ...freshState(), todo: S.todo, places: S.places, prefs: S.prefs }; save(); closeCard(); selectDay(selDate, true); } };
   $('#s-upd').onclick = async () => { const r = await navigator.serviceWorker?.getRegistration(); updAsked = true; try { await r?.update(); toast(r?.installing || r?.waiting ? 'New version found, loading it' : 'You have the newest version'); } catch { toast('Could not check. Try again with a connection'); } };
   $('#s-lock').onclick = () => { LS.del('tm.key'); location.reload(); };
 }
@@ -1042,20 +1238,26 @@ function bindRows(root) {
   for (const b of $$('.row-dir', root)) b.onclick = () => { const p = P(b.dataset.dir); remember(b.dataset.dir); closeSearch(); closeCard(); directionsTo(p); };
 }
 function remember(id) { const p = P(id); if (!POI[id]) return; const rec = LS.get('tm.recent', []).filter((r) => r.id !== id); rec.unshift({ id, p }); LS.set('tm.recent', rec.slice(0, 8)); }
+const WORDS = { eat: 'food restaurant eat', drink: 'bar drinks cocktail', see: 'sight', relax: 'spa massage hamam sauna bath', beer: 'craft beer taproom', spooky: 'spooky dark strange', michelin: 'michelin star', bib: 'michelin bib gourmand', view: 'view rooftop' };
+const wordsOf = (p) => [p.cat, ...(p.tags || [])].map((k) => WORDS[k] || '').join(' ');
 function localRows(v, c) {
   const q = v.toLowerCase(); let html = '';
   if (!q) {
     const rec = LS.get('tm.recent', []); for (const r of rec) POI[r.id] = POI[r.id] || r.p;
     html = rec.length ? `<div class="section-h">Recent</div>${rec.map((r) => rowHtml(r.id, r.p, r.p.kind || '', 'var(--text-3)')).join('')}` : '<p class="muted">Try "7-Eleven", "Starbucks", "Migros", "Canton Tower" or a street name.</p>';
   } else {
-    const mine = Object.entries(allPlaces()).filter(([, p]) => `${p.n} ${p.zh || ''} ${p.note || ''}`.toLowerCase().includes(q))
-      .sort((a, b) => (b[1].n.toLowerCase().includes(q) - a[1].n.toLowerCase().includes(q)) || km(c, a[1]) - km(c, b[1])).slice(0, 4);
+    const here = cityAt(c.lat, c.lon), rank = (p) => (`${p.n} ${p.zh || ''}`.toLowerCase().includes(q) ? 0 : wordsOf(p).includes(q) ? 1 : (p.note || '').toLowerCase().includes(q) ? 2 : 9);
+    const mine = Object.entries(allPlaces()).map(([id, p]) => [id, p, rank(p)]).filter((x) => x[2] < 9)
+      .sort((a, b) => a[2] + (a[1].c === here ? 0 : 1.5) - b[2] - (b[1].c === here ? 0 : 1.5) || km(c, a[1]) - km(c, b[1])).slice(0, 6);
+    const tips = q.length > 2 ? guideHits(q) : [];
     const cat = Object.entries(NEAR_WORDS).find(([, re]) => re.test(q))?.[0], N = cat && NEAR.find((x) => x[0] === cat);
     if (N) html += `<button class="prow" id="q-cat"><i style="--c:${N[4]}"></i><span><div class="n">${N[1]} near ${c.mine ? 'you' : 'here'}</div><div class="s">Show all on the map, closest first</div></span><span class="d"></span></button>`;
-    if (mine.length) html += `<div class="section-h">In your trip</div>${mine.map(([id, p]) => rowHtml(id, p, `${placeCity(p)}, ${CAT[p.cat] || ''}`, CITY[p.c].hex)).join('')}`;
+    const tipsHtml = tips.length ? `<div class="section-h">In the guides</div>${tips.map((g) => `<button class="prow" data-guide="${g.id}" data-at="${g.at}"><i style="--c:var(--text-3)"></i><span><div class="n">${esc(g.n)}</div><div class="s">${esc(g.title)}</div></span><span class="d"></span></button>`).join('')}` : '';
+    const mineHtml = mine.length ? `<div class="section-h">In your trip</div>${mine.map(([id, p]) => rowHtml(id, p, `${placeCity(p)}, ${CAT[p.cat] || ''}`, CITY[p.c].hex)).join('')}` : '';
+    html += mine[0]?.[2] === 0 ? mineHtml + tipsHtml : tipsHtml + mineHtml;      // a place with that name first, then the tips
     html += '<div id="q-map"><p class="muted">Searching the map</p></div>';
   }
-  $('#q-list').innerHTML = html; bindRows($('#q-list')); const N = $('#q-cat'); if (N) N.onclick = () => searchNearby(Object.entries(NEAR_WORDS).find(([, re]) => re.test(q))[0], c.lat, c.lon);
+  $('#q-list').innerHTML = html; bindRows($('#q-list')); for (const b of $$('[data-guide]', $('#q-list'))) b.onclick = () => { closeSearch(); openGuide(b.dataset.guide, b.dataset.at); }; const N = $('#q-cat'); if (N) N.onclick = () => searchNearby(Object.entries(NEAR_WORDS).find(([, re]) => re.test(q))[0], c.lat, c.lon);
 }
 // second map search for when Photon is down. Blocked in mainland China, so only outside it. Same shape as a Photon answer.
 let phDown = 0;
@@ -1089,6 +1291,8 @@ async function runSearch(v, c) {
   if (chain) hits.sort((a, b) => same(b[1]) - same(a[1]) || km(c, a[1]) - km(c, b[1])); else hits.sort((a, b) => exact(b[1]) - exact(a[1]));
   const generic = !/\S\s+\S/.test(v) && Object.values(NEAR_WORDS).some((re) => re.test(v.trim()));
   if (hits.filter(([, p]) => km(c, p) < 60).length > (generic ? 0 : 4)) for (let i = hits.length - 1; i >= 0; i--) if (km(c, hits[i][1]) >= 60) hits.splice(i, 1);
+  // half-matching names on another continent help nobody
+  for (let i = hits.length - 1; i >= 0; i--) { const p = hits[i][1]; if (!same(p) && km(c, p) > 300 && !Object.values(DATA.places).some((x) => km(x, p) < 40)) hits.splice(i, 1); }
   hits.splice(20);
   const amap = cn ? `<a class="prow" href="https://uri.amap.com/search?keyword=${encodeURIComponent(v)}&city=${encodeURIComponent(CITY[cityAt(c.lat, c.lon)].amap)}&src=tripline&callnative=1" target="_blank" rel="noopener"><i style="--c:var(--accent)"></i><span><div class="n">Search "${esc(v)}" in Amap</div><div class="s">Fuller shop list for mainland China</div></span><span class="d"></span></a>` : '';
   const near = hits.filter(([, p]) => km(c, p) < 60);
@@ -1204,11 +1408,13 @@ async function searchNearby(k, lat, lon) {
 
 /* ---------------- places named by another AI ---------------- */
 const plain = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-const alike = (a, b) => { const x = plain(a), y = plain(b), n = Math.min(x.length, y.length); return n >= (/[\u4e00-\u9fff]/.test(x + y) ? 2 : 4) && (x === y || (n / Math.max(x.length, y.length) >= 0.4 && (x.includes(y) || y.includes(x)))); };
+const alike = (a, b, min = 0.4) => { const x = plain(a), y = plain(b), n = Math.min(x.length, y.length); return n >= (/[\u4e00-\u9fff]/.test(x + y) ? 2 : 4) && (x === y || (n / Math.max(x.length, y.length) >= min && (x.includes(y) || y.includes(x)))); };
 // en, zh: the names it gave. Saved places win; then the map, only when the name really matches. Never a guessed pin.
 async function findPlace(en, zh, c) {
-  const own = Object.entries(allPlaces()).filter(([, p]) => km(c, p) < 60 && (alike(en, p.n) || (zh && p.zh && alike(zh, p.zh.split('（')[0])))).sort((a, b) => km(c, a[1]) - km(c, b[1]))[0];
-  if (own) return own[0];
+  // saved places need a nearly full match: "Tin Hau Temple, Causeway Bay" is not the one in Yau Ma Tei
+  const core = (s) => (s || '').replace(/\b(restaurant|hotel|cafe|the|guangzhou|shenzhen|hong kong|macau|istanbul)\b/gi, ' ').trim() || s;
+  const ownAt = (min) => Object.entries(allPlaces()).filter(([, p]) => km(c, p) < 60 && (alike(core(en), core(p.n), min) || (zh && p.zh && alike(zh, p.zh.split('（')[0], min)))).sort((a, b) => km(c, a[1]) - km(c, b[1]))[0]?.[0];
+  const own = ownAt(0.8); if (own) return own;
   // one lookup at a time: the free map search refuses bursts
   let hit = null, answered = false;
   for (const q of new Set([zh, en].filter(Boolean))) {
@@ -1219,7 +1425,7 @@ async function findPlace(en, zh, c) {
     hit = g.features.map((f) => ({ t: f.properties, lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] })).filter((h) => h.t.name && km(c, h) < 60 && [h.t.name, ...(h.t.names || [])].some((n) => alike(q, n)) && !/bus_stop|parking/.test(h.t.osm_value)).sort((a, b) => km(c, a) - km(c, b))[0];
     if (hit) break; await wait(300);
   }
-  if (!hit) return answered ? '' : null;
+  if (!hit) return ownAt(0.6) || (answered ? '' : null);
   const t = hit.t, id = `poi_${(t.osm_type || 'N').toLowerCase()}${t.osm_id}`, val = t.osm_value || '';
   POI[id] = POI[id] || { n: en || t.name, zh: zh || undefined, c: cityAt(hit.lat, hit.lon), cat: FOODISH.test(val) ? 'eat' : DRINKISH.test(val) ? 'drink' : MOVEISH.test(val) ? 'move' : 'see', lat: hit.lat, lon: hit.lon, addr: [[t.housenumber, t.street].filter(Boolean).join(' '), t.district, t.city || t.state].filter((x, i, a) => x && a.indexOf(x) === i).join(', '), kind: kindOf(val), osm: `${(t.osm_type || 'N')[0]}${t.osm_id}` };
   return id;
@@ -1238,6 +1444,8 @@ const API = {
   focusPlace(id) { const p = P(id); if (p) flyToWgs(p.lat, p.lon, 16); },
   focusDay(date) { selectDay(date, true); },
   setState(s) { S = s; save(); },
+  // undo one reply: only the days it changed go back, everything else stays
+  putBack(old, days, places) { for (const d of days) if (old.days[d]) S.days[d] = old.days[d]; for (const k of places || []) if (!Object.values(S.days).some((a) => a.some((x) => x.p === k))) delete S.places[k]; save(); },
   goUrl, findPlace, cityAt, toast,
   get here() { if (me) return { lat: me.lat, lon: me.lon, gps: 1 }; const c = centerWgs(); return { lat: c[0], lon: c[1] }; },
   mainland: (p) => inMainland(p.lat, p.lon),
@@ -1380,19 +1588,20 @@ async function boot() {
   const first = DATA.days[0].date, last = DATA.days[DATA.days.length - 1].date;
   const start = TEST ? TEST.date : DATA.days.find((d) => d.date === t) ? t : t < first ? first : last;
   drawTestBar(); track(true); selectDay(start, true); if (!TEST && !dayObj(t)) showTrip();      // before and after the trip: the whole picture first
-  startGeo();
+  dayNow = todayStr(); startGeo(); navigator.storage?.persist?.().catch(() => {});
   for (const b of $$('.tabs button')) b.onclick = () => showTab(b.dataset.tab);
   $('#overlay').onclick = closeCard;
   $('#btn-settings').onclick = openSettings;
   $('#btn-search').onclick = openSearch;
   $('#btn-fit').onclick = () => { layers.temp.clearLayers(); whole = !whole; fitDay(whole); };
   $('#btn-locate').onclick = () => {
-    if (!me) { toast('Waiting for your location'); return; }
+    if (!me) { toast(geoErr || 'Waiting for your location'); return; }
     follow = !follow; $('#btn-locate').classList.toggle('on', follow);
     if (follow) flyToWgs(me.lat, me.lon, 16);
   };
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if ($('#detail').hidden && NAV.route) NAV.close(); closeCard(); $('#driver').hidden = true; } });
-  setInterval(() => { if (moving || NAV.nav) return; drawTestBar(); track(true); if (!over && selDate === todayStr() && S.prefs.fromNow) { renderDay(); drawDay(); } }, 60000);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (!$('#driver').hidden) hideBig(); else { if ($('#detail').hidden && NAV.route) NAV.close(); closeCard(); } } });
+  const tick = () => { if (moving || (NAV.nav && !NAV.nav.done)) return; newDay(); drawTestBar(); track(true); if (!over && selDate === todayStr() && S.prefs.fromNow) { renderDay(); drawDay(); } };
+  setInterval(tick, 60000); document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { tick(); if (awake) stayAwake(true); } });
 }
 boot();
 window.TL = API;

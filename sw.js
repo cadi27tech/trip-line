@@ -1,4 +1,4 @@
-const VERSION = 'tl-v12';
+const VERSION = 'tl-v13';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'assistant.js', 'transit.js', 'nav.js', 'data.enc', 'manifest.webmanifest', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/anthropic.mjs', 'fonts/schibsted.woff2', 'icons/icon-192.png', 'icons/icon-512.png'];
 const TILE_HOSTS = /(\.is\.autonavi\.com|^tile\.openstreetmap\.org)$/;
 const ROUTE_HOST = 'routing.openstreetmap.de';
@@ -13,7 +13,7 @@ self.addEventListener('fetch', (e) => {
   if (TILE_HOSTS.test(url.hostname)) {
     e.respondWith(caches.open('tiles').then(async (c) => {
       const hit = await c.match(req.url); if (hit) return hit;
-      const res = await fetch(req.url, { mode: 'cors' });
+      const res = await fetch(req.url, { mode: 'cors', signal: AbortSignal.timeout(12000) }); // a tile that never answers would also hold back an app update
       if (res.ok) c.put(req.url, res.clone());
       return res;
     }).catch(() => new Response('', { status: 504 })));

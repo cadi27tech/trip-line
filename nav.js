@@ -141,6 +141,7 @@ export function createNav(X) {
       ready = R.opts.length > 0;
       if (ready) body = R.opts.map((o, i) => X.transitHtml(o, i, o.live ? null : R.depart ?? X.nowMin(), R.date, i === R.oi)).join('') + `<p class="rt-note">${X.pay(R.opts[0].city)}</p>`;
       if (R.busy) body += `<p class="rt-msg">Looking up buses</p>`;
+      else if (!ready && R.mode === 'ferry') body = '<p class="rt-msg">Follow the ferry time in your plan</p>';
       else if (!ready) body = `<p class="rt-msg">${R.mode === 'bus' ? (R.liveFail ? 'Bus times need a connection' : 'No direct bus for this time') : R.liveFail === false ? 'No metro, tram or bus connects these two places' : 'No metro or tram connects these two places. Take a car'}</p>`;
     } else if (profOf(R.mode)) {
       const rt = R.alts?.[R.ai];
@@ -155,10 +156,10 @@ export function createNav(X) {
     } else body = '<p class="rt-msg">Follow the booked departure</p>';
     const scroll = el.querySelector('.rt-body')?.scrollTop || 0;
     el.innerHTML = `<button class="grab" aria-label="Expand or shrink"></button><div class="rt-tabs">${tabs}</div><div class="rt-body steps">${body}${b.approx ? `<p class="rt-note">This pin is approximate. ${app} finds the place by name</p>` : ''}<a class="rt-ext" href="${X.goUrl(b, R.mode)}" target="_blank" rel="noopener">Open in ${app} instead</a></div>
-      <div class="rt-act">${can ? `<button class="btn accent" id="rt-go" ${ready ? '' : 'disabled'}>${use('i-nav')}Start</button>` : X.me && km(X.me, b) < 120 ? `<button class="btn accent" id="rt-me">${use('i-locate')}From my location</button>` : ''}${R.mode === 'taxi' && b.zh ? '<button class="btn" id="rt-drv">Driver card</button>' : ''}</div>`;
+      <div class="rt-act">${can ? `<button class="btn ${R.mode === 'taxi' ? '' : 'accent'}" id="rt-go" ${ready ? '' : 'disabled'}>${R.mode === 'taxi' ? 'Follow on the map' : `${use('i-nav')}Start`}</button>` : X.me && km(X.me, b) < 120 ? `<button class="btn accent" id="rt-me">${use('i-locate')}From my location</button>` : ''}${R.mode === 'taxi' ? '<button class="btn accent" id="rt-drv">Taxi card</button>' : ''}</div>`;
     el.querySelector('.rt-body').scrollTop = scroll;
     el.querySelector('.grab').onclick = () => el.classList.toggle('tall');
-    for (const x of $$('.rt-tab', el)) x.onclick = () => { R.mode = x.dataset.m; R.start = false; if (R.uid) X.saveMode(R.date, R.uid, R.mode); load(); };
+    for (const x of $$('.rt-tab', el)) x.onclick = () => { R.mode = x.dataset.m; R.start = false; if (R.uid && !['train', 'ferry', 'flight'].includes(R.via)) X.saveMode(R.date, R.uid, R.mode); load(); };
     for (const x of $$('.rt-alts .chip', el)) x.onclick = () => { R.ai = +x.dataset.a; paint(); drawPlan(false); };
     $$('.tr-opt > summary', el).forEach((x, i) => { x.onclick = (e) => { e.preventDefault(); R.oi = i; paint(); drawPlan(true); }; });
     if ($('#rt-go')) $('#rt-go').onclick = begin; if ($('#rt-me')) $('#rt-me').onclick = () => { R.from = 'me'; load(); }; if ($('#rt-drv')) $('#rt-drv').onclick = () => X.openDriver(b);

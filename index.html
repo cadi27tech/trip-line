@@ -44,12 +44,14 @@
     <button role="tab" data-tab="day" aria-selected="true">Plan</button>
     <button role="tab" data-tab="places">Places</button>
     <button role="tab" data-tab="wallet">Wallet</button>
+    <button role="tab" data-tab="guide">Guides</button>
     <button role="tab" data-tab="ask">Ask</button>
   </nav>
   <div class="sheet-body" id="sheet-body">
     <div class="pane" id="pane-day"></div>
     <div class="pane" id="pane-places" hidden></div>
     <div class="pane" id="pane-wallet" hidden></div>
+    <div class="pane" id="pane-guide" hidden></div>
     <div class="pane pane-ask" id="pane-ask" hidden></div>
   </div>
 </section>
@@ -57,7 +59,7 @@
 <div class="overlay" id="overlay" hidden></div>
 <section class="card-sheet" id="detail" hidden aria-modal="true" role="dialog"></section>
 <section class="search-screen" id="search" hidden role="dialog" aria-label="Search the map"></section>
-<section class="driver" id="driver" hidden role="dialog" aria-label="Driver card"></section>
+<section class="driver" id="driver" hidden role="dialog" aria-label="Show this screen"></section>
 
 <div class="lock" id="lock" hidden>
   <form class="lock-box" id="lock-form">

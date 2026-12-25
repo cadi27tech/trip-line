@@ -201,7 +201,7 @@ PLACE | name in English | name in local writing | street or area | why, in a few
 export function readPlaces(text) {
   const out = [];
   for (const raw of String(text).split(/\r?\n/)) {
-    const m = raw.replace(/[*`_]/g, '').replace(/｜/g, '|').match(/PLACE\s*\|(.+)/i); if (!m) continue;
+    const m = raw.replace(/\\\|/g, '|').replace(/[*`_]/g, '').replace(/[｜丨│┃]|\t+/g, '|').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/\[\d+\]|【[^】]*】/g, '').match(/\bPLACE\s*\d*\s*[|:：]\s*(?:\d+[.)]\s*)?(.+)/i); if (!m) continue;
     const [en, zh, area, why] = m[1].split('|').map((x) => x.trim());
     if (!en || /^name in english$/i.test(en) || out.some((o) => o.en === en)) continue;
     out.push({ en, zh: zh && zh !== en && !/^(-|n\/?a|none)$/i.test(zh) ? zh : '', area: area || '', why: why || '' });
@@ -239,7 +239,7 @@ function renderHand() {
 let findSeq = 0;
 async function findAll() {
   const out = $('#h-out'), list = readPlaces(hand.a), seq = ++findSeq;
-  if (!list.length) { out.textContent = hand.a.trim() ? 'No place lines in this answer. Ask it to "list the places as PLACE | English name | local name | area | why".' : 'Paste the answer first.'; return; }
+  if (!list.length) { out.textContent = hand.a.trim() ? '' : 'Paste the answer first.'; if (hand.a.trim()) { $('#toast').classList.remove('show'); out.innerHTML = 'I found no places in this answer.<br><button class="btn small" id="h-again">Copy a follow-up question</button>'; $('#h-again').onclick = () => copyText('Now list every place you suggested, one per line, exactly like this and nothing else:\nPLACE | name in English | name in local writing | street or area | why, in a few words').then((ok) => A.toast(ok ? 'Copied. Paste it in the same chat' : 'Could not copy')); } return; }
   const c = A.here, cn = A.mainland(c), city = A.CITY[A.cityAt(c.lat, c.lon)], ids = [];
   for (const [i, x] of list.entries()) { out.textContent = `Looking on the map, ${i + 1} of ${list.length}`; ids.push(await A.findPlace(x.en, x.zh, c)); if (seq !== findSeq || !out.isConnected) return; }
   out.textContent = '';
@@ -293,9 +293,14 @@ function persist() {
   chat.msgs = msgs; chat.view = chat.view.slice(-120);
   LS.set('tm.chat', chat);
 }
+function changed(snapshot) {
+  const old = JSON.parse(snapshot), S = A.state;
+  return { days: Object.keys(S.days).filter((d) => JSON.stringify(S.days[d]) !== JSON.stringify(old.days[d])), places: Object.keys(S.places).filter((k) => !old.places[k]) };
+}
 function undo(i) {
   const v = chat.view[i]; if (!v?.snapshot) return;
-  A.setState(JSON.parse(v.snapshot)); v.undo = null; v.text += ' (undone)'; delete v.snapshot;
+  if (!!v.test !== !!A.test) { A.toast(v.test ? 'That change was made in a test' : 'End the test first'); return; }
+  const old = JSON.parse(v.snapshot); A.putBack(old, v.days || Object.keys(old.days), v.places); v.undo = null; v.text += ' (undone)'; delete v.snapshot;
   chat.msgs.push({ role: 'user', content: 'I pressed Undo: the plan edits from your previous reply were reverted.' });
   chat.msgs.push({ role: 'assistant', content: 'Understood, the previous edits are reverted.' });
   persist(); A.refresh(A.selDate); paint();
@@ -378,6 +383,6 @@ async function send() {
     const last = chat.msgs[chat.msgs.length - 1];
     if (last?.role === 'user' && typeof last.content === 'string') chat.msgs.pop();
   }
-  if (edits.length) chat.view.push({ role: 'act', edit: true, text: edits.join('. '), undo: 1, snapshot });
+  if (edits.length) chat.view.push({ role: 'act', edit: true, text: edits.join('. '), undo: 1, snapshot, ...changed(snapshot), test: !!A.test });
   busy = false; persist(); paint();
 }
