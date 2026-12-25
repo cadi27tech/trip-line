@@ -313,11 +313,25 @@ async function client() {
 }
 function params(model) {
   const p = { model, max_tokens: 16000, thinking: { type: 'adaptive' }, system: systemPrompt(), tools: [...TOOLS, ...SERVER_TOOLS], messages: chat.msgs };
-  if (compat.fallbacks) { p.betas = ['server-side-fallback-2026-07-01']; p.fallbacks = 'default'; }
+  p.betas = [];
+  // the saved chat outlives app updates and trimming: old reasoning that no longer matches is dropped, not refused with a 400
+  if (compat.bind !== false) { p.betas.push('thinking-binding-controls-2026-08-01'); p.thinking.block_binding = { prefix_mismatch_behavior: 'drop_block' }; }
+  if (compat.fallbacks) { p.betas.push('server-side-fallback-2026-07-01'); p.fallbacks = 'default'; }
   if (compat.cache) p.cache_control = { type: 'ephemeral' };
   return p;
 }
 
+// what was said, without tool calls and reasoning: always a valid history
+function plainHistory(msgs) {
+  const out = [];
+  for (const m of msgs) {
+    const t = typeof m.content === 'string' ? m.content : m.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim(); if (!t) continue;
+    if (out.at(-1)?.role === m.role) out.at(-1).content += `\n\n${t}`; else out.push({ role: m.role, content: t });
+  }
+  while (out[0]?.role === 'assistant') out.shift();
+  return out;
+}
+const NO_CREDIT = /credit balance|billing|spend limit|usage limit/i;
 async function send() {
   if (busy) return;
   if (A.noAsk) return render(root, A);
@@ -331,7 +345,7 @@ async function send() {
   const edits = [];
   try {
     const { c, model } = await client();
-    let drops = 0;
+    let drops = 0, healed = false;
     for (let turn = 0; turn < 12; turn++) {
       let live = '';
       let msg;
@@ -341,8 +355,11 @@ async function send() {
         msg = await stream.finalMessage();
       } catch (err) {
         const m = String(err?.message || err);
-        if (err?.status === 400 && compat.fallbacks && /fallback|beta/i.test(m)) { compat.fallbacks = false; LS.set('tm.ai.compat', compat); turn--; continue; }
+        if (err?.status === 400 && compat.bind !== false && /block_binding|binding-controls/i.test(m) && !/signature/i.test(m)) { compat.bind = false; LS.set('tm.ai.compat', compat); turn--; continue; }
+        if (err?.status === 400 && compat.fallbacks && /fallback/i.test(m)) { compat.fallbacks = false; LS.set('tm.ai.compat', compat); turn--; continue; }
         if (err?.status === 400 && compat.cache && /cache_control/i.test(m)) { compat.cache = false; LS.set('tm.ai.compat', compat); turn--; continue; }
+        // a saved chat the service will not take back: go on with the words only, once
+        if (err?.status === 400 && !healed && !NO_CREDIT.test(m) && chat.msgs.length > 1 && typeof chat.msgs.at(-1).content === 'string') { healed = true; chat.msgs = plainHistory(chat.msgs); turn--; continue; }
         // mobile data drops mid-stream: nothing was saved from this turn, so retry it a few times
         if ((!err?.status || err.status >= 500 || err.status === 529) && drops < 3 && navigator.onLine !== false) { drops++; paint(); await new Promise((r) => setTimeout(r, 1500 * drops)); turn--; continue; }
         throw err;
@@ -354,6 +371,7 @@ async function send() {
       if (textOut.trim()) chat.view.push({ role: 'bot', text: textOut.trim() });
       if (msg.stop_reason === 'pause_turn') { paint(); continue; }
       const uses = msg.content.filter((b) => b.type === 'tool_use');
+      if (msg.stop_reason === 'max_tokens' && uses.length) chat.msgs.push({ role: 'user', content: uses.map((u) => ({ type: 'tool_result', tool_use_id: u.id, is_error: true, content: 'Not run: the answer was cut off' })) });
       if (msg.stop_reason === 'max_tokens') { chat.view.push({ role: 'act', text: 'The answer was cut off. Ask me to continue.' }); break; }
       if (!uses.length) break;
       const results = [];
@@ -374,10 +392,13 @@ async function send() {
   } catch (err) {
     const st = err?.status; const m = String(err?.message || err);
     let hint = '';
-    if (st === 401) hint = ' Check the API key in assistant settings.';
+    if (NO_CREDIT.test(m)) hint = ' The Anthropic account has no credit left or hit its limit. Check Billing at platform.claude.com. Gemini or Qwen still work from this tab.';
+    else if (st === 401) hint = ' Check the API key in assistant settings.';
     else if (st === 403) hint = ' Claude is not available from here. The map and plan still work.';
     else if (st === 429) hint = ' Rate limit, wait a minute.';
     else if (!navigator.onLine || /fetch|network/i.test(m)) hint = ' No connection right now. The map and plan still work offline.';
+    else if (st === 404) hint = ' This model name is not known. Check it in assistant settings.';
+    else if (st) hint = ` ${String(err?.error?.error?.message || m).slice(0, 180)}`;
     chat.view.push({ role: 'act', text: `Request failed${st ? ` (${st})` : ''}.${hint}` });
     // drop a dangling user turn so the history stays valid
     const last = chat.msgs[chat.msgs.length - 1];
