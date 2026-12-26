@@ -120,7 +120,7 @@ const newUid = () => `u${Date.now().toString(36)}${(uidSeq++).toString(36)}`;
 function freshState() {
   const days = {};
   for (const d of DATA.days) days[d.date] = d.items.map((it, i) => ({ ...it, uid: `${d.date}-${i}` }));
-  return { v: 1, days, places: {}, todo: {}, base: Object.fromEntries(Object.entries(days).map(([d, a]) => [d, JSON.stringify(a)])), prefs: { fromNow: true, theme: 'auto' } };
+  return { v: 1, days, places: {}, todo: Object.fromEntries((DATA.todo || []).filter((t) => t.done).map((t) => [t.id, true])), base: Object.fromEntries(Object.entries(days).map(([d, a]) => [d, JSON.stringify(a)])), prefs: { fromNow: true, theme: 'auto' } };
 }
 function loadState() {
   const s = LS.get('tm.state', null);
@@ -139,7 +139,7 @@ function loadState() {
       s.news[d] = 1;
     }
   }
-  return { ...f, ...s, base: f.base, prefs: { ...f.prefs, ...s.prefs } };
+  return { ...f, ...s, todo: { ...f.todo, ...s.todo }, base: f.base, prefs: { ...f.prefs, ...s.prefs } };
 }
 // a newer plan for a day: what was already done there stays done
 function carryTicks(from, to) { const left = [...from]; return to.map((x) => { const i = left.findIndex((y) => y.p === x.p); if (i < 0) return x; const [y] = left.splice(i, 1); return { ...x, ...(y.done ? { done: true } : {}), ...(y.at != null ? { at: y.at } : {}) }; }); }
@@ -754,7 +754,7 @@ const toBuy = (w) => w.buy && !S.todo?.[w.buy];
 function stripHtml(d) {
   const no = (d.r.it.dep || '').split(' ').pop(), nt = DATA.wallet.some((w) => toBuy(w) && w.when.includes(no));
   const t = d.left < 2 ? 'Leave now' : `Leave by ${fmtT(d.be - d.min)}`, u = d.left < 0 ? `${fmtMin(-d.left)} late` : d.left < 2 ? '' : `${fmtMin(d.left)} left`;
-  return `<button class="strip ${tone(d.left)}" id="nx-dep"><span><b>${esc(d.r.it.dep || d.r.p.n)}</b><small>${nt ? 'Ticket not bought. ' : ''}Be there ${fmtT(d.be)}${d.bags ? ', bags first' : ''}</small></span><span class="st-r"><strong>${t}</strong>${u ? `<small>${u}</small>` : ''}</span></button>`;
+  return `<button class="strip ${tone(d.left)}" id="nx-dep"><span><b>${esc(d.r.it.dep || d.r.p.n)}</b><small>${nt ? 'Ticket not issued yet. ' : ''}Be there ${fmtT(d.be)}${d.bags ? ', bags first' : ''}</small></span><span class="st-r"><strong>${t}</strong>${u ? `<small>${u}</small>` : ''}</span></button>`;
 }
 // what to do right now: where to go, when to leave, how long it takes, and whether the next booking is safe
 const goBtn = (mode, id, label) => `<button class="btn accent" id="${id}">${icon(mode === 'taxi' ? 'i-car' : 'i-nav')}${mode === 'taxi' ? 'Taxi card' : label}</button>`;
@@ -1025,7 +1025,7 @@ function renderWallet() {
   const tickets = W.filter((w) => w.qr).sort((a, b) => !!passed(a) - !!passed(b)).map((w) => `<div class="ticket ${passed(w) ? 'gone' : ''}"><div class="t-main"><div class="t-title">${esc(w.title)}</div><div class="t-when">${esc(niceDate(w.when))}</div><div class="t-when">${esc(w.where || '')}</div>
     <div class="t-code">Order <b>${esc(w.ref)}</b><br>Code <b>${esc(w.code)}</b></div><div class="t-when">${esc(w.paid ? `Paid ${w.paid}` : '')}</div></div>
     <button class="t-qr" data-qr="${w.k}" aria-label="Show the QR code full screen: ${esc(w.title)}"><img alt="" src="${DATA.qr[w.qr]}"><span>Tap to enlarge</span></button></div>`).join('');
-  const row = (w) => `<div class="wrow"><div class="a">${esc(w.title)}</div><div class="b">${esc(w.when || '')}</div><div class="c ${toBuy(w) ? 'alert' : ''}">${w.buy && !toBuy(w) ? 'Bought. The ticket is in the Trip.com app, the passport opens the gate' : `${esc(w.ref)}${w.note ? `. ${esc(w.note)}` : ''}`}</div>${w.tel ? `<a class="b" href="tel:${esc(w.tel.replace(/[^+\d]/g, ''))}">${esc(w.tel)}</a>` : ''}</div>`;
+  const row = (w) => `<div class="wrow"><div class="a">${esc(w.title)}</div><div class="b">${esc(w.when || '')}</div><div class="c ${toBuy(w) ? 'alert' : ''}">${w.buy && !toBuy(w) ? 'Issued. The ticket is in the Trip.com app, the passport opens the gate' : `${esc(w.ref)}${w.note ? `. ${esc(w.note)}` : ''}`}</div>${w.tel ? `<a class="b" href="tel:${esc(w.tel.replace(/[^+\d]/g, ''))}">${esc(w.tel)}</a>` : ''}</div>`;
   const grp = (pre) => W.filter((w) => !w.qr && w.k.startsWith(pre)).map(row).join('');
   const today = on ? W.filter((w) => w.day && !passed(w) && (w.out ? w.day <= td && td <= w.out : w.day === td)) : [];
   const all = [...(DATA.todo || [])].sort((a, b) => !!S.todo?.[a.id] - !!S.todo?.[b.id] || a.by.localeCompare(b.by)), apps = all.filter((t) => t.g === 'app'), jobs = all.filter((t) => t.g !== 'app'), left = (l) => l.filter((t) => !S.todo?.[t.id]).length;
